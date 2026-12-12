@@ -1,12 +1,14 @@
 package backend
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/atakanttl/relay/internal/config"
@@ -20,49 +22,29 @@ type turnUsage struct {
 }
 
 func spawnHeadless(brandCfg config.BrandConfig, opts SpawnOpts) (*TurnResult, error) {
-	now := time.Now()
-	sess := &state.Session{
-		Name:           opts.Name,
-		Brand:          opts.Brand,
-		Model:          opts.Model,
-		Effort:         opts.Effort,
-		Backend:        "headless",
-		Status:         "alive",
-		CWD:            opts.CWD,
-		WorktreePath:   opts.worktreePath,
-		WorktreeBranch: opts.worktreeBranch,
-		WorktreeRepo:   opts.worktreeRepo,
-		Turns:          1,
-		CreatedAt:      now,
-		LastTurnAt:     now,
-		LastPrompt:     opts.Prompt,
-	}
-	if err := state.PutNew(sess); err != nil {
-		return nil, err
-	}
-
 	start := time.Now()
 	sessionID, text, usage, err := runHeadlessTurn(brandCfg, opts.Brand, opts.Model, opts.Effort, opts.CWD, "", opts.Prompt, opts.Timeout, opts.nextDepth)
 	if err != nil {
-		_ = state.Delete(opts.Name)
 		return nil, err
 	}
 	dur := time.Since(start).Milliseconds()
 
-	sess.SessionID = sessionID
-	sess.LastTurnAt = time.Now()
-	sess.LastOutput = text
-	sess.LastDurationMs = dur
-	sess.TotalDurationMs = dur
-	sess.InputTokens = usage.InputTokens
-	sess.OutputTokens = usage.OutputTokens
-	sess.CostUSD = usage.CostUSD
-	if err := state.Put(sess); err != nil {
-		return nil, err
+	updated, uerr := state.UpdateExisting(opts.Name, func(s *state.Session) {
+		s.SessionID = sessionID
+		s.LastTurnAt = time.Now()
+		s.LastOutput = text
+		s.LastDurationMs = dur
+		s.TotalDurationMs = dur
+		s.InputTokens = usage.InputTokens
+		s.OutputTokens = usage.OutputTokens
+		s.CostUSD = usage.CostUSD
+	})
+	if uerr != nil {
+		return nil, uerr
 	}
 
 	return &TurnResult{
-		Session: sess,
+		Session: updated,
 		Output:  text,
 	}, nil
 }
@@ -81,25 +63,28 @@ func sendHeadless(brandCfg config.BrandConfig, sess *state.Session, opts SendOpt
 		return nil, err
 	}
 	dur := time.Since(start).Milliseconds()
-	if sessionID != "" {
-		sess.SessionID = sessionID
-	}
-	sess.Turns++
-	sess.Status = "alive"
-	sess.LastTurnAt = time.Now()
-	sess.LastPrompt = opts.Prompt
-	sess.LastOutput = text
-	sess.LastDurationMs = dur
-	sess.TotalDurationMs += dur
-	sess.InputTokens += usage.InputTokens
-	sess.OutputTokens += usage.OutputTokens
-	sess.CostUSD += usage.CostUSD
-	if err := state.Put(sess); err != nil {
-		return nil, err
+
+	updated, uerr := state.UpdateExisting(sess.Name, func(s *state.Session) {
+		if sessionID != "" {
+			s.SessionID = sessionID
+		}
+		s.Turns++
+		s.Status = "alive"
+		s.LastTurnAt = time.Now()
+		s.LastPrompt = opts.Prompt
+		s.LastOutput = text
+		s.LastDurationMs = dur
+		s.TotalDurationMs += dur
+		s.InputTokens += usage.InputTokens
+		s.OutputTokens += usage.OutputTokens
+		s.CostUSD += usage.CostUSD
+	})
+	if uerr != nil {
+		return &TurnResult{Session: sess, Output: text}, uerr
 	}
 
 	return &TurnResult{
-		Session: sess,
+		Session: updated,
 		Output:  text,
 	}, nil
 }
@@ -126,7 +111,7 @@ func runHeadlessTurn(brandCfg config.BrandConfig, brand, model, effort, cwd, res
 		if effort != "" {
 			args = append(args, "--thinking", effort)
 		}
-		args = append(args, prompt)
+		args = append(args, "--", prompt)
 		sessionID = sid
 
 	case "codex":
@@ -166,7 +151,7 @@ func runHeadlessTurn(brandCfg config.BrandConfig, brand, model, effort, cwd, res
 		if resumeID != "" {
 			args = append(args, "--conversation", resumeID)
 		}
-		args = append(args, prompt)
+		args = append(args, "--", prompt)
 
 	case "opencode":
 		modelSpec := model
@@ -177,7 +162,7 @@ func runHeadlessTurn(brandCfg config.BrandConfig, brand, model, effort, cwd, res
 		if resumeID != "" {
 			args = append(args, "--session", resumeID)
 		}
-		args = append(args, prompt)
+		args = append(args, "--", prompt)
 
 	default:
 		return "", "", turnUsage{}, fmt.Errorf("unsupported headless agent %q", brand)
@@ -185,16 +170,38 @@ func runHeadlessTurn(brandCfg config.BrandConfig, brand, model, effort, cwd, res
 
 	cmd := exec.CommandContext(ctx, bin, args...)
 	cmd.Dir = cwd
+	// Run in its own process group so timeouts kill grandchild processes (node/MCP servers) cleanly.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.WaitDelay = 3 * time.Second
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return nil
+		}
+		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	}
 	if stdinData != "" {
 		cmd.Stdin = strings.NewReader(stdinData)
 	}
 	if nextDepth > 0 {
 		cmd.Env = append(os.Environ(), fmt.Sprintf("RELAY_DEPTH=%d", nextDepth))
 	}
-	rawOut, runErr := cmd.CombinedOutput()
-	outStr := strings.TrimSpace(string(rawOut))
+
+	var stdoutBuf, stderrBuf bytes.Buffer
+	cmd.Stdout = &stdoutBuf
+	cmd.Stderr = &stderrBuf
+
+	runErr := cmd.Run()
+	outStr := strings.TrimSpace(stdoutBuf.String())
+	errStr := strings.TrimSpace(stderrBuf.String())
 	if runErr != nil {
-		return "", "", turnUsage{}, fmt.Errorf("%s headless turn failed: %w\n%s", brand, runErr, outStr)
+		if ctx.Err() == context.DeadlineExceeded {
+			return "", "", turnUsage{}, fmt.Errorf("%s headless turn timed out after %ds", brand, timeoutSec)
+		}
+		detail := errStr
+		if detail == "" {
+			detail = outStr
+		}
+		return "", "", turnUsage{}, fmt.Errorf("%s headless turn failed: %w\n%s", brand, runErr, detail)
 	}
 
 	switch brand {

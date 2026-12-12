@@ -164,6 +164,8 @@ func TestParseHCWaitAnyTargets(t *testing.T) {
 
 func initTempGitRepo(t *testing.T) string {
 	t.Helper()
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
 	dir := t.TempDir()
 	// Resolve symlinks (e.g. /var -> /private/var on macOS) to match git rev-parse --show-toplevel.
 	if resolved, err := filepath.EvalSymlinks(dir); err == nil {

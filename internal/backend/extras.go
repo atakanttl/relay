@@ -118,7 +118,7 @@ func Prune() ([]string, error) {
 }
 
 // PruneOlderThan removes all exited sessions, plus (if maxIdle > 0) any live sessions
-// idle longer than maxIdle (killing them cleanly first).
+// idle longer than maxIdle, running full KillWithInfo cleanup (worktrees + private transcripts) on every pruned session.
 func PruneOlderThan(maxIdle time.Duration) ([]string, error) {
 	if _, err := Reconcile(); err != nil {
 		return nil, err
@@ -128,10 +128,10 @@ func PruneOlderThan(maxIdle time.Duration) ([]string, error) {
 		return nil, err
 	}
 	now := time.Now()
-	var toRemove []*state.Session
+	var toRemove []string
 	for _, sess := range st.List() {
 		if sess.Status == "exited" {
-			toRemove = append(toRemove, sess)
+			toRemove = append(toRemove, sess.Name)
 			continue
 		}
 		if maxIdle > 0 {
@@ -140,39 +140,32 @@ func PruneOlderThan(maxIdle time.Duration) ([]string, error) {
 				last = sess.CreatedAt
 			}
 			if !last.IsZero() && now.Sub(last) >= maxIdle {
-				toRemove = append(toRemove, sess)
+				toRemove = append(toRemove, sess.Name)
 			}
 		}
 	}
 	var pruned []string
-	for _, sess := range toRemove {
-		if sess.Status == "exited" {
-			delete(st.Sessions, sess.Name)
-			pruned = append(pruned, sess.Name)
-		} else {
-			if _, err := KillWithInfo(sess.Name); err == nil {
-				delete(st.Sessions, sess.Name)
-				pruned = append(pruned, sess.Name)
-			}
-		}
-	}
-	if len(pruned) > 0 {
-		// Re-load if KillWithInfo modified state, then ensure exited ones are deleted.
-		fresh, err := state.Load()
-		if err == nil {
-			for _, name := range pruned {
-				delete(fresh.Sessions, name)
-			}
-			if err := state.Save(fresh); err != nil {
-				return pruned, err
-			}
+	for _, name := range toRemove {
+		if _, err := KillWithInfo(name); err == nil {
+			pruned = append(pruned, name)
 		}
 	}
 	return pruned, nil
 }
 
-// WaitAll waits for all active hc sessions to finish their current turns and returns their latest trimmed replies.
+func matchesCallerScope(sess *state.Session, callerID string) bool {
+	if callerID == "" || sess.ParentTerminalID == "" {
+		return true
+	}
+	return sess.ParentTerminalID == callerID
+}
+
+// WaitAll waits for all active hc sessions spawned by this caller to finish their current turns
+// and returns their latest replies (capturing outside the state lock).
 func WaitAll(cfg *config.Config, timeout int) ([]*TurnResult, error) {
+	if _, err := exec.LookPath("hc"); err != nil {
+		return nil, fmt.Errorf("`relay wait --all` requires Herdr (`hc` binary not found in PATH)")
+	}
 	if timeout <= 0 && cfg != nil {
 		timeout = cfg.DefaultTimeout
 	}
@@ -185,33 +178,52 @@ func WaitAll(cfg *config.Config, timeout int) ([]*TurnResult, error) {
 		return nil, fmt.Errorf("hc wait --children all failed: %w\n%s", err, strings.TrimSpace(string(out)))
 	}
 
+	st, err := state.Load()
+	if err != nil {
+		return nil, err
+	}
+	callerID := os.Getenv("HC_TERMINAL_ID")
+
+	type captured struct {
+		sess  *state.Session
+		reply string
+	}
+	var caps []captured
+	for _, sess := range st.List() {
+		if sess.Backend != "hc" || sess.Status == "exited" || sess.TerminalID == "" {
+			continue
+		}
+		if !matchesCallerScope(sess, callerID) {
+			continue
+		}
+		cp := *sess
+		reply, capErr := captureHCReply(&cp)
+		if capErr != nil {
+			continue
+		}
+		caps = append(caps, captured{sess: &cp, reply: reply})
+	}
+
 	var results []*TurnResult
 	now := time.Now()
 	err = state.Update(func(st *state.Store) error {
-		for _, sess := range st.List() {
-			if sess.Backend != "hc" || sess.Status == "exited" || sess.TerminalID == "" {
+		for _, c := range caps {
+			cur, ok := st.Sessions[c.sess.Name]
+			if !ok {
 				continue
 			}
-			reply, capErr := captureHCReply(sess)
-			if capErr != nil {
-				continue
+			if c.reply != cur.LastOutput {
+				cur.LastTurnAt = now
 			}
-			if reply != sess.LastOutput {
-				sess.LastTurnAt = now
-			}
-			sess.LastOutput = reply
-			sess.Status = "alive"
-			results = append(results, &TurnResult{
-				Session: sess,
-				Output:  reply,
-			})
+			cur.LastOutput = c.reply
+			cur.Status = "alive"
+			applyCapturedMeta(cur, c.sess)
+			cp := *cur
+			results = append(results, &TurnResult{Session: &cp, Output: c.reply})
 		}
 		return nil
 	})
-	if err != nil {
-		return results, err
-	}
-	return results, nil
+	return results, err
 }
 
 func parseHCWaitAnyTargets(raw []byte) []string {
@@ -275,8 +287,12 @@ func parseHCWaitAnyTargets(raw []byte) []string {
 	return targets
 }
 
-// WaitAny waits for the next active hc session to finish a turn and returns its latest trimmed reply.
+// WaitAny waits for the next active hc session spawned by this caller to finish a turn
+// and returns its latest reply (capturing outside the state lock).
 func WaitAny(cfg *config.Config, timeout int) ([]*TurnResult, error) {
+	if _, err := exec.LookPath("hc"); err != nil {
+		return nil, fmt.Errorf("`relay wait --any` requires Herdr (`hc` binary not found in PATH)")
+	}
 	if timeout <= 0 && cfg != nil {
 		timeout = cfg.DefaultTimeout
 	}
@@ -290,41 +306,75 @@ func WaitAny(cfg *config.Config, timeout int) ([]*TurnResult, error) {
 	}
 
 	targets := parseHCWaitAnyTargets(out)
+	if len(targets) == 0 {
+		return nil, nil
+	}
 	targetSet := make(map[string]bool, len(targets))
 	for _, t := range targets {
 		targetSet[t] = true
 	}
 
+	st, err := state.Load()
+	if err != nil {
+		return nil, err
+	}
+	callerID := os.Getenv("HC_TERMINAL_ID")
+
+	type captured struct {
+		sess  *state.Session
+		reply string
+	}
+	var caps []captured
+	for _, sess := range st.List() {
+		if sess.Backend != "hc" || sess.Status == "exited" || sess.TerminalID == "" {
+			continue
+		}
+		if !matchesCallerScope(sess, callerID) {
+			continue
+		}
+		if !targetSet[sess.TerminalID] && !targetSet[sess.Name] {
+			continue
+		}
+		cp := *sess
+		reply, capErr := captureHCReply(&cp)
+		if capErr != nil {
+			continue
+		}
+		caps = append(caps, captured{sess: &cp, reply: reply})
+	}
+
 	var results []*TurnResult
 	now := time.Now()
 	err = state.Update(func(st *state.Store) error {
-		for _, sess := range st.List() {
-			if sess.Backend != "hc" || sess.Status == "exited" || sess.TerminalID == "" {
+		for _, c := range caps {
+			cur, ok := st.Sessions[c.sess.Name]
+			if !ok {
 				continue
 			}
-			if len(targetSet) > 0 && !targetSet[sess.TerminalID] && !targetSet[sess.Name] {
-				continue
+			if c.reply != cur.LastOutput {
+				cur.LastTurnAt = now
 			}
-			reply, capErr := captureHCReply(sess)
-			if capErr != nil {
-				continue
-			}
-			if reply != sess.LastOutput {
-				sess.LastTurnAt = now
-			}
-			sess.LastOutput = reply
-			sess.Status = "alive"
-			results = append(results, &TurnResult{
-				Session: sess,
-				Output:  reply,
-			})
+			cur.LastOutput = c.reply
+			cur.Status = "alive"
+			applyCapturedMeta(cur, c.sess)
+			cp := *cur
+			results = append(results, &TurnResult{Session: &cp, Output: c.reply})
 		}
 		return nil
 	})
-	if err != nil {
-		return results, err
+	return results, err
+}
+
+func rollbackWorktree(repoRoot, wtPath, branch string) {
+	if repoRoot == "" {
+		return
 	}
-	return results, nil
+	if wtPath != "" {
+		_ = exec.Command("git", "-C", repoRoot, "worktree", "remove", "--force", wtPath).Run()
+	}
+	if branch != "" {
+		_ = exec.Command("git", "-C", repoRoot, "branch", "-D", branch).Run()
+	}
 }
 
 func setupWorktree(cwd, name string) (wtPath, wtBranch, repoRoot string, err error) {
@@ -359,7 +409,9 @@ func KillWithInfo(name string) (*KillResult, error) {
 		return nil, err
 	}
 	if sess.Backend == "hc" && sess.TerminalID != "" {
-		_ = killHC(sess.TerminalID)
+		if err := killHC(sess.TerminalID); err != nil {
+			return nil, err
+		}
 	}
 	if sess.TranscriptPath != "" {
 		// Only remove relay-managed private transcripts (e.g. pi); never delete CLI-owned histories (e.g. codex).
@@ -370,6 +422,7 @@ func KillWithInfo(name string) (*KillResult, error) {
 	if err := state.Delete(name); err != nil {
 		return nil, err
 	}
+	state.RemoveSessionLock(name)
 
 	res := &KillResult{Name: name}
 	if sess.WorktreePath == "" {

@@ -3,6 +3,7 @@ package backend
 import (
 	"encoding/json"
 	"fmt"
+	"os"
 	"os/exec"
 	"regexp"
 	"strconv"
@@ -19,11 +20,31 @@ type hcRunResponse struct {
 	State   string `json:"state"`
 }
 
+// preTrustPath runs an optional `trust-path` helper ONLY when explicitly opted in via RELAY_TRUST_PATH=1.
 func preTrustPath(cwd string) {
+	if os.Getenv("RELAY_TRUST_PATH") != "1" {
+		return
+	}
 	if _, err := exec.LookPath("trust-path"); err != nil {
 		return
 	}
 	_ = exec.Command("trust-path", cwd).Run()
+}
+
+func applyCapturedMeta(dst, src *state.Session) {
+	if src.TranscriptPath != "" && dst.TranscriptPath == "" {
+		dst.TranscriptPath = src.TranscriptPath
+	}
+	if src.SessionID != "" && dst.SessionID == "" {
+		dst.SessionID = src.SessionID
+	}
+	if src.InputTokens > 0 || src.OutputTokens > 0 {
+		dst.InputTokens = src.InputTokens
+		dst.OutputTokens = src.OutputTokens
+	}
+	if src.CostUSD > 0 {
+		dst.CostUSD = src.CostUSD
+	}
 }
 
 const defaultHCReadLines = 500
@@ -118,34 +139,15 @@ func spawnHC(brandCfg config.BrandConfig, opts SpawnOpts) (*TurnResult, error) {
 	var claudeSessionID string
 	if opts.Brand == "pi" {
 		transcriptPath = piTranscriptPath(opts.Name)
+		// Ensure we never silently resume a leftover transcript from a previous session.
+		if transcriptPath != "" {
+			_ = os.Remove(transcriptPath)
+		}
 	} else if opts.Brand == "claude" {
 		claudeSessionID = newUUIDv4()
 	}
 
-	now := time.Now()
-	sess := &state.Session{
-		Name:           opts.Name,
-		Brand:          opts.Brand,
-		Model:          opts.Model,
-		Effort:         opts.Effort,
-		Backend:        "hc",
-		Status:         "alive",
-		CWD:            opts.CWD,
-		SessionID:      claudeSessionID,
-		TranscriptPath: transcriptPath,
-		WorktreePath:   opts.worktreePath,
-		WorktreeBranch: opts.worktreeBranch,
-		WorktreeRepo:   opts.worktreeRepo,
-		Turns:          1,
-		CreatedAt:      now,
-		LastTurnAt:     now,
-		LastPrompt:     opts.Prompt,
-	}
-	// Atomically reserve the session name under flock before launching hc.
-	if err := state.PutNew(sess); err != nil {
-		return nil, err
-	}
-
+	parentID := os.Getenv("HC_TERMINAL_ID")
 	cmdArgv := buildHCCommand(brandCfg, opts, transcriptPath, claudeSessionID)
 	hcArgs := []string{
 		"run", "--bg", "--json",
@@ -157,7 +159,9 @@ func spawnHC(brandCfg config.BrandConfig, opts SpawnOpts) (*TurnResult, error) {
 
 	out, err := exec.Command("hc", hcArgs...).CombinedOutput()
 	if err != nil {
-		_ = state.Delete(opts.Name)
+		if transcriptPath != "" {
+			_ = os.Remove(transcriptPath)
+		}
 		return nil, fmt.Errorf("hc run failed: %w\n%s", err, strings.TrimSpace(string(out)))
 	}
 
@@ -167,8 +171,19 @@ func spawnHC(brandCfg config.BrandConfig, opts SpawnOpts) (*TurnResult, error) {
 	if termID == "" {
 		termID = opts.Name
 	}
-	sess.TerminalID = termID
-	if err := state.Put(sess); err != nil {
+
+	sess, err := state.UpdateExisting(opts.Name, func(s *state.Session) {
+		s.TerminalID = termID
+		s.ParentTerminalID = parentID
+		s.SessionID = claudeSessionID
+		s.TranscriptPath = transcriptPath
+		s.Status = "alive"
+	})
+	if err != nil {
+		_ = killHC(termID)
+		if transcriptPath != "" {
+			_ = os.Remove(transcriptPath)
+		}
 		return nil, err
 	}
 
@@ -177,7 +192,7 @@ func spawnHC(brandCfg config.BrandConfig, opts SpawnOpts) (*TurnResult, error) {
 
 	if opts.BG {
 		if err := hcSendText(termID, opts.Prompt, false, 0); err != nil {
-			return &TurnResult{Session: sess}, err
+			return &TurnResult{Session: sess, Running: true}, err
 		}
 		return &TurnResult{Session: sess, Running: true}, nil
 	}
@@ -189,28 +204,37 @@ func spawnHC(brandCfg config.BrandConfig, opts SpawnOpts) (*TurnResult, error) {
 
 	reply, err := captureHCReply(sess)
 	if err != nil {
-		return &TurnResult{Session: sess}, err
+		return &TurnResult{Session: sess, Running: true}, err
 	}
 	dur := time.Since(start).Milliseconds()
-	sess.LastOutput = reply
-	sess.LastTurnAt = time.Now()
-	sess.LastDurationMs = dur
-	sess.TotalDurationMs += dur
-	_ = state.Put(sess)
+	updated, uerr := state.UpdateExisting(opts.Name, func(s *state.Session) {
+		s.LastOutput = reply
+		s.LastTurnAt = time.Now()
+		s.LastDurationMs = dur
+		s.TotalDurationMs += dur
+		applyCapturedMeta(s, sess)
+	})
+	if uerr != nil {
+		return &TurnResult{Session: sess, Output: reply}, uerr
+	}
 
 	return &TurnResult{
-		Session: sess,
+		Session: updated,
 		Output:  reply,
 	}, nil
 }
 
 func sendHC(sess *state.Session, opts SendOpts) (*TurnResult, error) {
 	start := time.Now()
-	sess.Turns++
-	sess.LastTurnAt = time.Now()
-	sess.LastPrompt = opts.Prompt
-	sess.Status = "alive"
-	_ = state.Put(sess)
+	sess, err := state.UpdateExisting(sess.Name, func(s *state.Session) {
+		s.Turns++
+		s.LastTurnAt = time.Now()
+		s.LastPrompt = opts.Prompt
+		s.Status = "alive"
+	})
+	if err != nil {
+		return nil, err
+	}
 
 	if opts.BG {
 		if err := hcSendText(sess.TerminalID, opts.Prompt, false, 0); err != nil {
@@ -228,14 +252,19 @@ func sendHC(sess *state.Session, opts SendOpts) (*TurnResult, error) {
 		return &TurnResult{Session: sess}, err
 	}
 	dur := time.Since(start).Milliseconds()
-	sess.LastOutput = reply
-	sess.LastTurnAt = time.Now()
-	sess.LastDurationMs = dur
-	sess.TotalDurationMs += dur
-	_ = state.Put(sess)
+	updated, uerr := state.UpdateExisting(sess.Name, func(s *state.Session) {
+		s.LastOutput = reply
+		s.LastTurnAt = time.Now()
+		s.LastDurationMs = dur
+		s.TotalDurationMs += dur
+		applyCapturedMeta(s, sess)
+	})
+	if uerr != nil {
+		return &TurnResult{Session: sess, Output: reply}, uerr
+	}
 
 	return &TurnResult{
-		Session: sess,
+		Session: updated,
 		Output:  reply,
 	}, nil
 }
@@ -296,8 +325,15 @@ func readHC(termID string, lines int) (string, error) {
 func killHC(termID string) error {
 	out, err := exec.Command("hc", "kill", termID).CombinedOutput()
 	if err != nil {
+		msg := strings.ToLower(string(out))
+		// Treat already-exited / not-found terminals as cleaned up.
+		if strings.Contains(msg, "not found") || strings.Contains(msg, "finished") || strings.Contains(msg, "already") {
+			_ = exec.Command("hc", "rm", termID).Run()
+			return nil
+		}
 		return fmt.Errorf("hc kill failed: %w\n%s", err, strings.TrimSpace(string(out)))
 	}
+	_ = exec.Command("hc", "rm", termID).Run()
 	return nil
 }
 

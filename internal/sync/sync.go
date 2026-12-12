@@ -66,18 +66,17 @@ func All(cfg *config.Config) []BrandResult {
 					added++
 				}
 			}
-			// Preserve the current default in the list if it wasn't returned.
-			if b.Default != "" {
-				hasDefault := false
-				for _, m := range models {
-					if m == b.Default {
-						hasDefault = true
-						break
-					}
+			// If the current default isn't in the synced models (e.g. fresh user with different subscriptions),
+			// switch to the first discovered model so spawn works out of the box.
+			hasDefault := false
+			for _, m := range models {
+				if m == b.Default {
+					hasDefault = true
+					break
 				}
-				if !hasDefault {
-					models = append([]string{b.Default}, models...)
-				}
+			}
+			if !hasDefault {
+				b.Default = models[0]
 			}
 			b.Models = models
 			if modelLevels != nil {
@@ -98,12 +97,34 @@ func All(cfg *config.Config) []BrandResult {
 	return results
 }
 
-func fetchCodexModels() ([]string, map[string][]string, error) {
+func codexHomeDir() (string, error) {
+	if env := strings.TrimSpace(os.Getenv("CODEX_HOME")); env != "" {
+		return env, nil
+	}
 	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(home, ".codex"), nil
+}
+
+func claudeConfigDir() (string, error) {
+	if env := strings.TrimSpace(os.Getenv("CLAUDE_CONFIG_DIR")); env != "" {
+		return env, nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(home, ".claude"), nil
+}
+
+func fetchCodexModels() ([]string, map[string][]string, error) {
+	codexDir, err := codexHomeDir()
 	if err != nil {
 		return nil, nil, err
 	}
-	p := filepath.Join(home, ".codex", "models_cache.json")
+	p := filepath.Join(codexDir, "models_cache.json")
 	data, err := os.ReadFile(p)
 	if err != nil {
 		return nil, nil, err
@@ -151,11 +172,11 @@ func fetchCodexModels() ([]string, map[string][]string, error) {
 }
 
 func fetchClaudeModels() ([]string, map[string][]string, error) {
-	home, err := os.UserHomeDir()
+	claudeDir, err := claudeConfigDir()
 	if err != nil {
 		return nil, nil, err
 	}
-	dir := filepath.Join(home, ".claude", "cache", "model-catalog")
+	dir := filepath.Join(claudeDir, "cache", "model-catalog")
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return nil, nil, err
@@ -241,9 +262,12 @@ func fetchOpenCodeModels(bin string) ([]string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
-	raw, err := exec.CommandContext(ctx, bin, "models").CombinedOutput()
+	raw, err := exec.CommandContext(ctx, bin, "models").Output()
 	if err != nil {
-		return nil, fmt.Errorf("%w: %s", err, strings.TrimSpace(string(raw)))
+		if ee, ok := err.(*exec.ExitError); ok && len(ee.Stderr) > 0 {
+			return nil, fmt.Errorf("%w: %s", err, strings.TrimSpace(string(ee.Stderr)))
+		}
+		return nil, err
 	}
 
 	seen := map[string]bool{}
@@ -265,14 +289,12 @@ func fetchOpenCodeModels(bin string) ([]string, error) {
 		}
 	}
 	sort.Strings(goModels)
-	if len(goModels) > 0 {
-		return goModels, nil
-	}
 	sort.Strings(otherModels)
-	if len(otherModels) == 0 {
+	all := append(goModels, otherModels...)
+	if len(all) == 0 {
 		return nil, fmt.Errorf("no models returned by %s models", bin)
 	}
-	return otherModels, nil
+	return all, nil
 }
 
 var agyModelRe = regexp.MustCompile(`\b((?:gemini|claude|gpt)-[a-z0-9][a-z0-9._-]*)\b`)
@@ -318,16 +340,20 @@ func fetchPiModels(bin string) ([]string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
-	raw, err := exec.CommandContext(ctx, bin, "--list-models").CombinedOutput()
+	raw, err := exec.CommandContext(ctx, bin, "--list-models").Output()
 	if err != nil {
-		return nil, fmt.Errorf("%w: %s", err, strings.TrimSpace(string(raw)))
+		if ee, ok := err.(*exec.ExitError); ok && len(ee.Stderr) > 0 {
+			return nil, fmt.Errorf("%w: %s", err, strings.TrimSpace(string(ee.Stderr)))
+		}
+		return nil, err
 	}
 
 	seen := map[string]bool{}
 	var out []string
 	for _, line := range strings.Split(string(raw), "\n") {
 		fields := strings.Fields(line)
-		if len(fields) < 2 {
+		// `pi --list-models` prints a table with at least 4 columns: provider model context max-out ...
+		if len(fields) < 4 {
 			continue
 		}
 		if fields[0] == "provider" && fields[1] == "model" {

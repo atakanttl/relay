@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 )
 
 // BrandOrder defines the canonical display order of supported brands.
@@ -31,13 +32,46 @@ type Config struct {
 	Brands         map[string]BrandConfig `json:"brands"`
 }
 
-// Path returns ~/.config/relay/config.json.
+// Path returns $XDG_CONFIG_HOME/relay/config.json or ~/.config/relay/config.json.
 func Path() (string, error) {
+	if xdg := strings.TrimSpace(os.Getenv("XDG_CONFIG_HOME")); xdg != "" {
+		return filepath.Join(xdg, "relay", "config.json"), nil
+	}
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return "", err
 	}
 	return filepath.Join(home, ".config", "relay", "config.json"), nil
+}
+
+// Clone returns a deep copy of Config safe for concurrent mutation (e.g. TUI async sync).
+func (c *Config) Clone() *Config {
+	if c == nil {
+		return nil
+	}
+	out := &Config{
+		DefaultTimeout: c.DefaultTimeout,
+		Brands:         make(map[string]BrandConfig, len(c.Brands)),
+	}
+	for k, b := range c.Brands {
+		bc := b
+		bc.EffortLevels = append([]string(nil), b.EffortLevels...)
+		bc.Models = append([]string(nil), b.Models...)
+		bc.Aliases = make(map[string]string, len(b.Aliases))
+		for ak, av := range b.Aliases {
+			bc.Aliases[ak] = av
+		}
+		bc.ModelEfforts = make(map[string]string, len(b.ModelEfforts))
+		for mk, mv := range b.ModelEfforts {
+			bc.ModelEfforts[mk] = mv
+		}
+		bc.ModelLevels = make(map[string][]string, len(b.ModelLevels))
+		for lk, lv := range b.ModelLevels {
+			bc.ModelLevels[lk] = append([]string(nil), lv...)
+		}
+		out.Brands[k] = bc
+	}
+	return out
 }
 
 // DefaultConfig returns sensible defaults matched to the local machine's installed CLIs.
@@ -176,7 +210,7 @@ func DefaultConfig() *Config {
 	}
 }
 
-// Load reads config from ~/.config/relay/config.json, creating it with defaults if missing.
+// Load reads config from disk, returning DefaultConfig() without side-effect writes if missing.
 func Load() (*Config, error) {
 	p, err := Path()
 	if err != nil {
@@ -184,11 +218,7 @@ func Load() (*Config, error) {
 	}
 	data, err := os.ReadFile(p)
 	if os.IsNotExist(err) {
-		cfg := DefaultConfig()
-		if saveErr := Save(cfg); saveErr != nil {
-			return cfg, nil
-		}
-		return cfg, nil
+		return DefaultConfig(), nil
 	}
 	if err != nil {
 		return nil, err
@@ -237,25 +267,56 @@ func Load() (*Config, error) {
 	return &cfg, nil
 }
 
-// Save writes config atomically to ~/.config/relay/config.json.
+// Save writes config atomically under an exclusive flock with 0700/0600 permissions.
 func Save(cfg *Config) error {
 	p, err := Path()
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+	dir := filepath.Dir(p)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
+	lockPath := filepath.Join(dir, "config.lock")
+	lf, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = lf.Close() }()
+	if err := syscall.Flock(int(lf.Fd()), syscall.LOCK_EX); err != nil {
+		return err
+	}
+	defer func() { _ = syscall.Flock(int(lf.Fd()), syscall.LOCK_UN) }()
+
 	data, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
 		return err
 	}
 	data = append(data, '\n')
-	tmp := p + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+	tmp, err := os.CreateTemp(dir, "config-*.tmp")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, p)
+	tmpName := tmp.Name()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := os.Rename(tmpName, p); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	return nil
 }
 
 // NormalizeBrand maps user-facing brand names to canonical keys.

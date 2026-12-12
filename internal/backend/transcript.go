@@ -28,8 +28,30 @@ func piTranscriptPath(name string) string {
 	if err != nil {
 		return ""
 	}
-	_ = os.MkdirAll(dir, 0o755)
+	_ = os.MkdirAll(dir, 0o700)
 	return filepath.Join(dir, name+".jsonl")
+}
+
+func codexHomeDir() (string, error) {
+	if env := strings.TrimSpace(os.Getenv("CODEX_HOME")); env != "" {
+		return env, nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(home, ".codex"), nil
+}
+
+func claudeConfigDir() (string, error) {
+	if env := strings.TrimSpace(os.Getenv("CLAUDE_CONFIG_DIR")); env != "" {
+		return env, nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(home, ".claude"), nil
 }
 
 // readStructuredReply tries to extract the final assistant reply + usage directly from the
@@ -66,11 +88,11 @@ func readStructuredReply(sess *state.Session) (string, turnUsage, bool) {
 }
 
 func findCodexTranscript(cwd string, createdAt time.Time, selfName string) (string, string) {
-	home, err := os.UserHomeDir()
+	codexDir, err := codexHomeDir()
 	if err != nil {
 		return "", ""
 	}
-	sessionsRoot := filepath.Join(home, ".codex", "sessions")
+	sessionsRoot := filepath.Join(codexDir, "sessions")
 
 	// Collect transcript paths already claimed by other active relay sessions.
 	claimed := map[string]bool{}
@@ -83,7 +105,6 @@ func findCodexTranscript(cwd string, createdAt time.Time, selfName string) (stri
 	}
 
 	wantCWD := normalizePath(cwd)
-	// Check today's and yesterday's date directories (both local and UTC to handle midnight boundary).
 	ref := createdAt
 	if ref.IsZero() {
 		ref = time.Now()
@@ -97,10 +118,12 @@ func findCodexTranscript(cwd string, createdAt time.Time, selfName string) (stri
 	type candidate struct {
 		path      string
 		sessionID string
-		modTime   time.Time
+		created   time.Time
 	}
 	var cands []candidate
-	minTime := ref.Add(-10 * time.Second)
+	// Only accept sessions created at or after spawn (2s tolerance for clock/startup skew).
+	// This prevents grabbing an older parent Codex session running in the same cwd.
+	minCreated := ref.Add(-2 * time.Second)
 
 	for dir := range dateDirs {
 		matches, err := filepath.Glob(filepath.Join(dir, "rollout-*.jsonl"))
@@ -112,21 +135,30 @@ func findCodexTranscript(cwd string, createdAt time.Time, selfName string) (stri
 				continue
 			}
 			info, err := os.Stat(p)
-			if err != nil || info.ModTime().Before(minTime) {
+			if err != nil || info.ModTime().Before(minCreated) {
 				continue
 			}
-			metaCWD, sid := readCodexSessionMeta(p)
+			metaCWD, sid, metaCreated := readCodexSessionMeta(p)
 			if wantCWD != "" && metaCWD != "" && normalizePath(metaCWD) != wantCWD {
 				continue
 			}
-			cands = append(cands, candidate{path: p, sessionID: sid, modTime: info.ModTime()})
+			// Prefer explicit session_meta creation timestamp; fall back to file mtime only if absent.
+			if !metaCreated.IsZero() {
+				if metaCreated.Before(minCreated) {
+					continue
+				}
+			} else {
+				metaCreated = info.ModTime()
+			}
+			cands = append(cands, candidate{path: p, sessionID: sid, created: metaCreated})
 		}
 	}
 	if len(cands) == 0 {
 		return "", ""
 	}
+	// Pick the earliest session created after spawn (closest match to this spawn, not a later sibling).
 	sort.Slice(cands, func(i, j int) bool {
-		return cands[i].modTime.After(cands[j].modTime)
+		return cands[i].created.Before(cands[j].created)
 	})
 	return cands[0].path, cands[0].sessionID
 }
@@ -141,10 +173,10 @@ func normalizePath(p string) string {
 	return filepath.Clean(p)
 }
 
-func readCodexSessionMeta(path string) (cwd, sessionID string) {
+func readCodexSessionMeta(path string) (cwd, sessionID string, created time.Time) {
 	f, err := os.Open(path)
 	if err != nil {
-		return "", ""
+		return "", "", time.Time{}
 	}
 	defer func() { _ = f.Close() }()
 
@@ -156,11 +188,13 @@ func readCodexSessionMeta(path string) (cwd, sessionID string) {
 			continue
 		}
 		var entry struct {
-			Type    string `json:"type"`
-			Payload struct {
+			Timestamp string `json:"timestamp"`
+			Type      string `json:"type"`
+			Payload   struct {
 				CWD       string `json:"cwd"`
 				SessionID string `json:"session_id"`
 				ID        string `json:"id"`
+				Timestamp string `json:"timestamp"`
 			} `json:"payload"`
 		}
 		if err := json.Unmarshal([]byte(line), &entry); err != nil {
@@ -171,10 +205,19 @@ func readCodexSessionMeta(path string) (cwd, sessionID string) {
 			if sid == "" {
 				sid = entry.Payload.ID
 			}
-			return entry.Payload.CWD, sid
+			ts := entry.Payload.Timestamp
+			if ts == "" {
+				ts = entry.Timestamp
+			}
+			if ts != "" {
+				if parsed, perr := time.Parse(time.RFC3339Nano, ts); perr == nil {
+					created = parsed
+				}
+			}
+			return entry.Payload.CWD, sid, created
 		}
 	}
-	return "", ""
+	return "", "", time.Time{}
 }
 
 func parseCodexTranscriptFile(path string) (string, turnUsage, bool) {
@@ -219,6 +262,11 @@ func parseCodexTranscriptFile(path string) (string, turnUsage, bool) {
 				continue
 			}
 			switch ev.Type {
+			case "task_started", "user_message":
+				// New turn began — reset previous turn's answer so an interrupted or unflushed
+				// turn never returns a stale reply from an earlier turn.
+				lastMsg = ""
+				fallbackMsg = ""
 			case "task_complete":
 				if msg := strings.TrimSpace(ev.LastAgentMessage); msg != "" {
 					lastMsg = msg
@@ -239,6 +287,11 @@ func parseCodexTranscriptFile(path string) (string, turnUsage, bool) {
 				} `json:"content"`
 			}
 			if err := json.Unmarshal(entry.Payload, &item); err != nil {
+				continue
+			}
+			if item.Type == "message" && item.Role == "user" {
+				lastMsg = ""
+				fallbackMsg = ""
 				continue
 			}
 			if item.Type == "message" && item.Role == "assistant" {
@@ -268,11 +321,11 @@ func parseCodexTranscriptFile(path string) (string, turnUsage, bool) {
 }
 
 func findClaudeTranscript(sessionID string) string {
-	home, err := os.UserHomeDir()
+	claudeDir, err := claudeConfigDir()
 	if err != nil || sessionID == "" {
 		return ""
 	}
-	matches, err := filepath.Glob(filepath.Join(home, ".claude", "projects", "*", sessionID+".jsonl"))
+	matches, err := filepath.Glob(filepath.Join(claudeDir, "projects", "*", sessionID+".jsonl"))
 	if err != nil || len(matches) == 0 {
 		return ""
 	}
@@ -320,7 +373,6 @@ func parsePiTranscriptFile(path string) (string, turnUsage, bool) {
 		}
 		switch entry.Message.Role {
 		case "user":
-			// New turn started — reset turn texts so we only return the latest turn's reply.
 			turnTexts = nil
 		case "assistant":
 			if u := entry.Message.Usage; u != nil {
@@ -347,7 +399,6 @@ func parsePiTranscriptFile(path string) (string, turnUsage, bool) {
 	if len(turnTexts) == 0 {
 		return "", totalUsage, false
 	}
-	// Return the final assistant text block(s) of the latest turn (skipping earlier narration before tool calls if a final answer exists).
 	return turnTexts[len(turnTexts)-1], totalUsage, true
 }
 
@@ -361,6 +412,7 @@ func parseClaudeTranscriptFile(path string) (string, turnUsage, bool) {
 	type claudeLine struct {
 		Type    string `json:"type"`
 		Message *struct {
+			ID      string          `json:"id"`
 			Role    string          `json:"role"`
 			Content json.RawMessage `json:"content"`
 			Usage   *struct {
@@ -370,8 +422,12 @@ func parseClaudeTranscriptFile(path string) (string, turnUsage, bool) {
 		} `json:"message"`
 	}
 
-	var totalUsage turnUsage
+	// Deduplicate assistant usage by message.id (Claude Code writes multiple JSONL lines
+	// per assistant message, each repeating the same message.id and usage).
+	usageByMsgID := map[string]turnUsage{}
+	var anonUsage turnUsage
 	var turnTexts []string
+
 	scanner := bufio.NewScanner(f)
 	scanner.Buffer(make([]byte, 0, 64*1024), 8*1024*1024)
 	for scanner.Scan() {
@@ -384,7 +440,6 @@ func parseClaudeTranscriptFile(path string) (string, turnUsage, bool) {
 			continue
 		}
 		if entry.Type == "user" || entry.Message.Role == "user" {
-			// Only reset on real text user prompts (skip tool_result user entries).
 			if isClaudeTextUserMessage(entry.Message.Content) {
 				turnTexts = nil
 			}
@@ -392,13 +447,24 @@ func parseClaudeTranscriptFile(path string) (string, turnUsage, bool) {
 		}
 		if entry.Type == "assistant" || entry.Message.Role == "assistant" {
 			if u := entry.Message.Usage; u != nil {
-				totalUsage.InputTokens += u.InputTokens
-				totalUsage.OutputTokens += u.OutputTokens
+				tu := turnUsage{InputTokens: u.InputTokens, OutputTokens: u.OutputTokens}
+				if entry.Message.ID != "" {
+					usageByMsgID[entry.Message.ID] = tu
+				} else {
+					anonUsage.InputTokens += tu.InputTokens
+					anonUsage.OutputTokens += tu.OutputTokens
+				}
 			}
 			if txt := extractClaudeContentText(entry.Message.Content); txt != "" {
 				turnTexts = append(turnTexts, txt)
 			}
 		}
+	}
+
+	totalUsage := anonUsage
+	for _, u := range usageByMsgID {
+		totalUsage.InputTokens += u.InputTokens
+		totalUsage.OutputTokens += u.OutputTokens
 	}
 
 	if len(turnTexts) == 0 {

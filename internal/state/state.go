@@ -2,39 +2,45 @@ package state
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"syscall"
 	"time"
 )
 
+// ErrNotFound is returned when a session does not exist (or was killed while a turn was running).
+var ErrNotFound = errors.New("session not found")
+
 // Session represents a live or resumable subagent spawned by relay.
 type Session struct {
-	Name            string    `json:"name"`
-	Brand           string    `json:"brand"`
-	Model           string    `json:"model"`
-	Effort          string    `json:"effort,omitempty"`
-	Backend         string    `json:"backend"`          // "hc" or "headless"
-	Status          string    `json:"status,omitempty"` // "alive" or "exited"
-	CWD             string    `json:"cwd"`
-	TerminalID      string    `json:"terminal_id,omitempty"`      // hc terminal address/name
-	SessionID       string    `json:"session_id,omitempty"`       // CLI session/conversation/thread ID
-	TranscriptPath  string    `json:"transcript_path,omitempty"`  // structured JSONL transcript file (pi/claude on hc)
-	WorktreePath    string    `json:"worktree_path,omitempty"`
-	WorktreeBranch  string    `json:"worktree_branch,omitempty"`
-	WorktreeRepo    string    `json:"worktree_repo,omitempty"`
-	Turns           int       `json:"turns"`
-	CreatedAt       time.Time `json:"created_at"`
-	LastTurnAt      time.Time `json:"last_turn_at"`
-	LastPrompt      string    `json:"last_prompt,omitempty"`
-	LastOutput      string    `json:"last_output,omitempty"`
-	LastDurationMs  int64     `json:"last_duration_ms,omitempty"`
-	TotalDurationMs int64     `json:"total_duration_ms,omitempty"`
-	InputTokens     int       `json:"input_tokens,omitempty"`
-	OutputTokens    int       `json:"output_tokens,omitempty"`
-	CostUSD         float64   `json:"cost_usd,omitempty"`
+	Name             string    `json:"name"`
+	Brand            string    `json:"brand"`
+	Model            string    `json:"model"`
+	Effort           string    `json:"effort,omitempty"`
+	Backend          string    `json:"backend"`                    // "hc" or "headless"
+	Status           string    `json:"status,omitempty"`           // "alive" or "exited"
+	CWD              string    `json:"cwd"`
+	TerminalID       string    `json:"terminal_id,omitempty"`      // hc terminal address/name
+	ParentTerminalID string    `json:"parent_terminal_id,omitempty"` // hc caller terminal ID
+	SessionID        string    `json:"session_id,omitempty"`       // CLI session/conversation/thread ID
+	TranscriptPath   string    `json:"transcript_path,omitempty"`  // structured JSONL transcript file
+	WorktreePath     string    `json:"worktree_path,omitempty"`
+	WorktreeBranch   string    `json:"worktree_branch,omitempty"`
+	WorktreeRepo     string    `json:"worktree_repo,omitempty"`
+	Turns            int       `json:"turns"`
+	CreatedAt        time.Time `json:"created_at"`
+	LastTurnAt       time.Time `json:"last_turn_at"`
+	LastPrompt       string    `json:"last_prompt,omitempty"`
+	LastOutput       string    `json:"last_output,omitempty"`
+	LastDurationMs   int64     `json:"last_duration_ms,omitempty"`
+	TotalDurationMs  int64     `json:"total_duration_ms,omitempty"`
+	InputTokens      int       `json:"input_tokens,omitempty"`
+	OutputTokens     int       `json:"output_tokens,omitempty"`
+	CostUSD          float64   `json:"cost_usd,omitempty"`
 }
 
 // Store holds all tracked sessions on disk.
@@ -42,8 +48,11 @@ type Store struct {
 	Sessions map[string]*Session `json:"sessions"`
 }
 
-// Dir returns ~/.local/state/relay.
+// Dir returns $XDG_STATE_HOME/relay or ~/.local/state/relay.
 func Dir() (string, error) {
+	if xdg := strings.TrimSpace(os.Getenv("XDG_STATE_HOME")); xdg != "" {
+		return filepath.Join(xdg, "relay"), nil
+	}
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return "", err
@@ -51,7 +60,7 @@ func Dir() (string, error) {
 	return filepath.Join(home, ".local", "state", "relay"), nil
 }
 
-// Path returns ~/.local/state/relay/sessions.json.
+// Path returns the path to sessions.json.
 func Path() (string, error) {
 	dir, err := Dir()
 	if err != nil {
@@ -60,7 +69,7 @@ func Path() (string, error) {
 	return filepath.Join(dir, "sessions.json"), nil
 }
 
-// TranscriptsDir returns ~/.local/state/relay/transcripts.
+// TranscriptsDir returns the directory for relay-managed private transcripts.
 func TranscriptsDir() (string, error) {
 	dir, err := Dir()
 	if err != nil {
@@ -69,17 +78,52 @@ func TranscriptsDir() (string, error) {
 	return filepath.Join(dir, "transcripts"), nil
 }
 
+// WithSessionLock acquires an exclusive per-session flock so concurrent sends to
+// the same session serialize cleanly instead of racing on a single CLI session ID.
+func WithSessionLock(name string, fn func() error) error {
+	dir, err := Dir()
+	if err != nil {
+		return err
+	}
+	lockDir := filepath.Join(dir, "locks")
+	if err := os.MkdirAll(lockDir, 0o700); err != nil {
+		return err
+	}
+	lockPath := filepath.Join(lockDir, name+".lock")
+	lf, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return fmt.Errorf("open session lock %s: %w", lockPath, err)
+	}
+	defer func() { _ = lf.Close() }()
+
+	if err := syscall.Flock(int(lf.Fd()), syscall.LOCK_EX); err != nil {
+		return fmt.Errorf("flock %s: %w", lockPath, err)
+	}
+	defer func() { _ = syscall.Flock(int(lf.Fd()), syscall.LOCK_UN) }()
+
+	return fn()
+}
+
+// RemoveSessionLock removes the per-session lock file when a session is killed.
+func RemoveSessionLock(name string) {
+	dir, err := Dir()
+	if err != nil {
+		return
+	}
+	_ = os.Remove(filepath.Join(dir, "locks", name+".lock"))
+}
+
 func withLock(shared bool, fn func(p string) error) error {
 	p, err := Path()
 	if err != nil {
 		return err
 	}
 	dir := filepath.Dir(p)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
 	lockPath := filepath.Join(dir, "sessions.lock")
-	lf, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o644)
+	lf, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return fmt.Errorf("open state lock %s: %w", lockPath, err)
 	}
@@ -117,7 +161,7 @@ func loadUnlocked(p string) (*Store, error) {
 
 func saveUnlocked(p string, st *Store) error {
 	dir := filepath.Dir(p)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
 	data, err := json.MarshalIndent(st, "", "  ")
@@ -136,7 +180,7 @@ func saveUnlocked(p string, st *Store) error {
 		_ = os.Remove(tmpName)
 		return err
 	}
-	if err := tmp.Chmod(0o644); err != nil {
+	if err := tmp.Chmod(0o600); err != nil {
 		_ = tmp.Close()
 		_ = os.Remove(tmpName)
 		return err
@@ -184,6 +228,23 @@ func Update(fn func(st *Store) error) error {
 	})
 }
 
+// UpdateExisting atomically updates an existing session under lock, returning ErrNotFound
+// if the session was deleted (prevents in-flight turns from resurrecting killed sessions).
+func UpdateExisting(name string, fn func(sess *Session)) (*Session, error) {
+	var updated *Session
+	err := Update(func(st *Store) error {
+		sess, ok := st.Sessions[name]
+		if !ok {
+			return fmt.Errorf("%w: %q", ErrNotFound, name)
+		}
+		fn(sess)
+		cp := *sess
+		updated = &cp
+		return nil
+	})
+	return updated, err
+}
+
 // List returns sessions sorted by creation time (newest first).
 func (s *Store) List() []*Session {
 	out := make([]*Session, 0, len(s.Sessions))
@@ -223,9 +284,10 @@ func Get(name string) (*Session, error) {
 	}
 	sess, ok := st.Sessions[name]
 	if !ok {
-		return nil, fmt.Errorf("session %q not found (run `relay ls` to see active sessions)", name)
+		return nil, fmt.Errorf("%w: %q (run `relay ls` to see active sessions)", ErrNotFound, name)
 	}
-	return sess, nil
+	cp := *sess
+	return &cp, nil
 }
 
 // Delete removes a session from disk atomically.

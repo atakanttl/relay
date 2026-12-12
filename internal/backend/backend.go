@@ -106,7 +106,7 @@ func sanitizeName(raw string) string {
 }
 
 func generateName(brand string) string {
-	var b [2]byte
+	var b [4]byte
 	_, _ = rand.Read(b[:])
 	return fmt.Sprintf("%s-%s", brand, hex.EncodeToString(b[:]))
 }
@@ -142,56 +142,127 @@ func Spawn(cfg *config.Config, opts SpawnOpts) (*TurnResult, error) {
 		opts.Timeout = cfg.DefaultTimeout
 	}
 
-	name := sanitizeName(opts.Name)
-	if name == "" {
-		name = generateName(opts.Brand)
-	}
-	opts.Name = name
-
 	brandCfg, ok := cfg.Brands[opts.Brand]
 	if !ok {
 		return nil, fmt.Errorf("agent %q not configured", opts.Brand)
 	}
 	opts.Effort = cfg.ResolveEffort(opts.Brand, opts.Model, opts.Effort)
 
+	// Reserve the session name atomically BEFORE creating any worktree or spawning any process.
+	explicitName := sanitizeName(opts.Name)
+	now := time.Now()
+	var reserved *state.Session
+	if explicitName != "" {
+		opts.Name = explicitName
+		reserved = &state.Session{
+			Name:       opts.Name,
+			Brand:      opts.Brand,
+			Model:      opts.Model,
+			Effort:     opts.Effort,
+			Backend:    chosenBackend,
+			Status:     "alive",
+			CWD:        opts.CWD,
+			Turns:      1,
+			CreatedAt:  now,
+			LastTurnAt: now,
+			LastPrompt: opts.Prompt,
+		}
+		if err := state.PutNew(reserved); err != nil {
+			return nil, err
+		}
+	} else {
+		var putErr error
+		for i := 0; i < 8; i++ {
+			opts.Name = generateName(opts.Brand)
+			reserved = &state.Session{
+				Name:       opts.Name,
+				Brand:      opts.Brand,
+				Model:      opts.Model,
+				Effort:     opts.Effort,
+				Backend:    chosenBackend,
+				Status:     "alive",
+				CWD:        opts.CWD,
+				Turns:      1,
+				CreatedAt:  now,
+				LastTurnAt: now,
+				LastPrompt: opts.Prompt,
+			}
+			putErr = state.PutNew(reserved)
+			if putErr == nil {
+				break
+			}
+		}
+		if putErr != nil {
+			return nil, putErr
+		}
+	}
+
+	// Roll back reserved state (and any created worktree) if setup or launch fails.
+	rollback := func() {
+		_ = state.Delete(opts.Name)
+		if opts.worktreePath != "" && opts.worktreeRepo != "" {
+			rollbackWorktree(opts.worktreeRepo, opts.worktreePath, opts.worktreeBranch)
+		}
+	}
+
 	if opts.Worktree {
 		wtPath, wtBranch, repoRoot, err := setupWorktree(opts.CWD, opts.Name)
 		if err != nil {
+			rollback()
 			return nil, err
 		}
 		opts.CWD = wtPath
 		opts.worktreePath = wtPath
 		opts.worktreeBranch = wtBranch
 		opts.worktreeRepo = repoRoot
+		_, _ = state.UpdateExisting(opts.Name, func(s *state.Session) {
+			s.CWD = wtPath
+			s.WorktreePath = wtPath
+			s.WorktreeBranch = wtBranch
+			s.WorktreeRepo = repoRoot
+		})
 	}
 
+	var res *TurnResult
 	if chosenBackend == "hc" {
-		return spawnHC(brandCfg, opts)
+		res, err = spawnHC(brandCfg, opts)
+	} else {
+		if opts.BG {
+			fmt.Fprintln(os.Stderr, "relay: note: --bg is only asynchronous on the Herdr (hc) backend; running synchronously on headless")
+		}
+		res, err = spawnHeadless(brandCfg, opts)
 	}
-	if opts.BG {
-		fmt.Fprintln(os.Stderr, "relay: note: --bg is only asynchronous on the Herdr (hc) backend; running synchronously on headless")
-	}
-	return spawnHeadless(brandCfg, opts)
-}
-
-// Send delivers a follow-up prompt to an existing live/resumable session.
-func Send(cfg *config.Config, opts SendOpts) (*TurnResult, error) {
-	sess, err := state.Get(opts.Name)
-	if err != nil {
+	if err != nil && (res == nil || !res.Running) {
+		rollback()
 		return nil, err
 	}
+	return res, err
+}
+
+// Send delivers a follow-up prompt to an existing live/resumable session,
+// serialized per session so concurrent sends never race on one CLI session ID.
+func Send(cfg *config.Config, opts SendOpts) (*TurnResult, error) {
 	if opts.Timeout <= 0 {
 		opts.Timeout = cfg.DefaultTimeout
 	}
-	brandCfg, ok := cfg.Brands[sess.Brand]
-	if !ok {
-		return nil, fmt.Errorf("agent %q not configured", sess.Brand)
-	}
-
-	if sess.Backend == "hc" {
-		return sendHC(sess, opts)
-	}
-	return sendHeadless(brandCfg, sess, opts)
+	var res *TurnResult
+	err := state.WithSessionLock(opts.Name, func() error {
+		sess, err := state.Get(opts.Name)
+		if err != nil {
+			return err
+		}
+		brandCfg, ok := cfg.Brands[sess.Brand]
+		if !ok {
+			return fmt.Errorf("agent %q not configured", sess.Brand)
+		}
+		if sess.Backend == "hc" {
+			res, err = sendHC(sess, opts)
+		} else {
+			res, err = sendHeadless(brandCfg, sess, opts)
+		}
+		return err
+	})
+	return res, err
 }
 
 // Read inspects a session's latest output.
@@ -208,8 +279,11 @@ func Read(name string, lines int) (string, *state.Session, error) {
 		if err != nil {
 			return sess.LastOutput, sess, err
 		}
-		sess.LastOutput = out
-		_ = state.Put(sess)
+		if updated, uerr := state.UpdateExisting(name, func(s *state.Session) {
+			s.LastOutput = out
+		}); uerr == nil {
+			sess = updated
+		}
 		return out, sess, nil
 	}
 	return sess.LastOutput, sess, nil
@@ -232,13 +306,18 @@ func Wait(cfg *config.Config, name string, timeout int) (string, *state.Session,
 		if err != nil {
 			return "", sess, err
 		}
-		if reply != sess.LastOutput {
-			sess.LastTurnAt = time.Now()
+		updated, uerr := state.UpdateExisting(name, func(s *state.Session) {
+			if reply != s.LastOutput {
+				s.LastTurnAt = time.Now()
+			}
+			s.LastOutput = reply
+			s.Status = "alive"
+			applyCapturedMeta(s, sess)
+		})
+		if uerr != nil {
+			return reply, sess, uerr
 		}
-		sess.LastOutput = reply
-		sess.Status = "alive"
-		_ = state.Put(sess)
-		return reply, sess, nil
+		return reply, updated, nil
 	}
 	return sess.LastOutput, sess, nil
 }

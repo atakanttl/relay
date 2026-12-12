@@ -104,3 +104,23 @@ func TestCmdWaitValidation(t *testing.T) {
 		t.Fatal("expected error when no session name and no --all/--any")
 	}
 }
+
+func TestReorderFlags(t *testing.T) {
+	valFlags := map[string]bool{"m": true, "model": true, "n": true}
+	boolFlags := map[string]bool{"bg": true, "worktree": true}
+	got := reorderFlags([]string{"claude", "summarize this", "-m", "haiku", "--bg"}, valFlags, boolFlags)
+	want := []string{"-m", "haiku", "--bg", "claude", "summarize this"}
+	if len(got) != len(want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("got[%d]=%q, want %q (full: %v)", i, got[i], want[i], got)
+		}
+	}
+
+	got2 := reorderFlags([]string{"claude", "--", "-m", "not-a-flag"}, valFlags, boolFlags)
+	if len(got2) != 4 || got2[2] != "-m" {
+		t.Fatalf("got2=%v, want flags after -- untouched", got2)
+	}
+}

@@ -20,9 +20,11 @@ Never kill-and-respawn on a bad answer, and **do NOT auto-kill a subagent immedi
    relay spawn <agent> [-m <alias|model>] [--name <handle>] [--cwd <dir>] [--worktree] [-f <context-file>] [--bg] "<task>"
    ```
    - Agents: `pi`, `codex`, `claude`, `agy` (or `gemini`), `opencode`.
+   - Put flags (`-m`, `--effort`, `--name`, `--cwd`, `--worktree`, `-f`, `--bg`) before the prompt (or use `--` before prompts starting with `-`).
+   - Subagents run with workspace-edit approval enabled (`acceptEdits` / `--approve-for-me` / `--auto`); only spawn them on trusted repositories.
    - For long/multi-line prompts, pass `-` (or pipe stdin) to avoid shell quoting issues, or `-f <file>` to prepend a brief/context file.
-   - Pass `--worktree` when spawning parallel subagents that edit code in the same git repo (requires at least one git commit).
-   - **Herdr (`hc`) only:** Use `--bg` to launch multiple subagents in parallel, then `relay wait --any` or `relay wait --all`. Outside Herdr (headless backend), `spawn` runs synchronously.
+   - Pass `--worktree` when spawning parallel subagents that edit code in the same git repo (creates `<repo>-relay-<name>`, requires ≥1 git commit).
+   - **Herdr (`hc`) only:** Use `--bg` to launch multiple subagents in parallel, then `relay wait --any` or `relay wait --all` (scoped to this terminal's children). Outside Herdr (headless backend), `spawn` runs synchronously.
 2. **Inspect** the returned output (or `relay read <handle>`).
 3. **Steer / fix in-place** if anything is wrong or incomplete:
    ```sh
@@ -41,6 +43,7 @@ Never kill-and-respawn on a bad answer, and **do NOT auto-kill a subagent immedi
 - `relay ls` — list sessions with live `alive`/`exited` status, duration, idle age, tokens/cost, and worktree branch.
 - `relay prune [--stale 2h]` — clean up exited sessions (and optionally kill/prune forgotten sessions idle longer than `--stale`).
 - `relay read <handle> [--raw]` — read latest output.
-- `relay wait <handle> | --any | --all` — wait for `--bg` session(s) to finish and return trimmed replies.
+- `relay attach <handle>` — attach interactively (`hc`: `Ctrl+Q` to detach; `headless`: `Ctrl+D` to exit).
+- `relay wait <handle> | --any | --all` — wait for `--bg` session(s) to finish (Herdr `hc` only).
 - `relay kill <handle>... | --all` — terminate active session(s).
 - `relay` (interactive) — Bubble Tea TUI to configure models/efforts/aliases, attach to live sessions (`a`), prune (`p`), or kill (`x`).

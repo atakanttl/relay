@@ -56,6 +56,10 @@ func TestPutNewAndConcurrentUpdates(t *testing.T) {
 	if err := Delete("sess-00"); err != nil {
 		t.Fatalf("Delete: %v", err)
 	}
+	// UpdateExisting must NOT resurrect a deleted session.
+	if _, err := UpdateExisting("sess-00", func(s *Session) { s.LastOutput = "ghost" }); err == nil {
+		t.Fatalf("expected UpdateExisting on deleted session to return ErrNotFound")
+	}
 	st, err = Load()
 	if err != nil {
 		t.Fatalf("Load after delete: %v", err)

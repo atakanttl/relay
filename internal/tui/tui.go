@@ -204,12 +204,13 @@ type Model struct {
 
 	sessions []*state.Session
 
-	inputMode  inputMode
-	inputBuf   string
-	statusMsg  string
-	statusErr  bool
-	width      int
-	height     int
+	inputMode       inputMode
+	inputBuf        string
+	confirmKillAll  bool
+	statusMsg       string
+	statusErr       bool
+	width           int
+	height          int
 }
 
 // Run launches the interactive Bubble Tea TUI.
@@ -295,6 +296,7 @@ func (m *Model) setErr(msg string) {
 }
 
 type syncDoneMsg struct {
+	cfg     *config.Config
 	results []modelsync.BrandResult
 }
 
@@ -303,9 +305,12 @@ type attachDoneMsg struct {
 	err  error
 }
 
+// runSyncCmd syncs a deep clone of cfg to avoid concurrent map read/write races with View/Update.
 func runSyncCmd(cfg *config.Config) tea.Cmd {
+	cloned := cfg.Clone()
 	return func() tea.Msg {
-		return syncDoneMsg{results: modelsync.All(cfg)}
+		res := modelsync.All(cloned)
+		return syncDoneMsg{cfg: cloned, results: res}
 	}
 }
 
@@ -317,6 +322,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case syncDoneMsg:
+		if msg.cfg != nil {
+			m.cfg = msg.cfg
+			m.brands = msg.cfg.OrderedBrands()
+		}
 		var okParts []string
 		var errParts []string
 		for _, r := range msg.results {
@@ -431,8 +440,9 @@ func (m Model) handleInputKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 	case tea.KeyBackspace:
-		if len(m.inputBuf) > 0 {
-			m.inputBuf = m.inputBuf[:len(m.inputBuf)-1]
+		runes := []rune(m.inputBuf)
+		if len(runes) > 0 {
+			m.inputBuf = string(runes[:len(runes)-1])
 		}
 		return m, nil
 	default:
@@ -544,6 +554,13 @@ func (m Model) handleModelsKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 					}
 				}
 				b.Models = filtered
+				if b.Default == it.value {
+					if len(filtered) > 0 {
+						b.Default = filtered[0]
+					} else {
+						b.Default = ""
+					}
+				}
 				m.setStatus(fmt.Sprintf("Removed model %s from %s", it.value, key))
 			} else {
 				delete(b.Aliases, it.label)
@@ -563,6 +580,9 @@ func (m Model) handleModelsKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 }
 
 func (m Model) handleSessionsKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	if msg.String() != "K" {
+		m.confirmKillAll = false
+	}
 	switch msg.String() {
 	case "up", "k":
 		if m.sessionIdx > 0 {
@@ -608,7 +628,7 @@ func (m Model) handleSessionsKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.setStatus(fmt.Sprintf("Pruned %d exited session(s): %s", len(pruned), strings.Join(pruned, ", ")))
 		}
 		m.reloadSessions()
-	case "x", "d":
+	case "x":
 		if len(m.sessions) > 0 && m.sessionIdx < len(m.sessions) {
 			name := m.sessions[m.sessionIdx].Name
 			info, err := backend.KillWithInfo(name)
@@ -630,6 +650,16 @@ func (m Model) handleSessionsKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.reloadSessions()
 		}
 	case "K":
+		if len(m.sessions) == 0 {
+			m.setStatus("No sessions to kill")
+			return m, nil
+		}
+		if !m.confirmKillAll {
+			m.confirmKillAll = true
+			m.setErr(fmt.Sprintf("Press K again to kill ALL %d session(s) across all projects", len(m.sessions)))
+			return m, nil
+		}
+		m.confirmKillAll = false
 		killed, err := backend.KillAll()
 		if err != nil {
 			m.setErr(err.Error())

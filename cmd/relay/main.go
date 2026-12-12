@@ -117,12 +117,46 @@ func resolvePrompt(args []string, useStdin bool, stdin io.Reader, isTTY func() b
 	return prompt, nil
 }
 
-func cmdSpawn(cfg *config.Config, args []string) error {
-	var brandArg string
-	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
-		brandArg = args[0]
-		args = args[1:]
+// reorderFlags hoists known flags that appear after positional args (up to "--")
+// so commands like `relay spawn claude "task" -m haiku` work as expected instead of
+// silently embedding `-m haiku` in the prompt.
+func reorderFlags(args []string, valueFlags, boolFlags map[string]bool) []string {
+	var flags, positional []string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			positional = append(positional, args[i:]...)
+			break
+		}
+		if strings.HasPrefix(a, "-") && len(a) > 1 {
+			name := strings.TrimLeft(a, "-")
+			hasEq := strings.Contains(name, "=")
+			if hasEq {
+				name = name[:strings.IndexByte(name, '=')]
+			}
+			if valueFlags[name] {
+				flags = append(flags, a)
+				if !hasEq && i+1 < len(args) {
+					i++
+					flags = append(flags, args[i])
+				}
+				continue
+			}
+			if boolFlags[name] {
+				flags = append(flags, a)
+				continue
+			}
+		}
+		positional = append(positional, a)
 	}
+	return append(flags, positional...)
+}
+
+func cmdSpawn(cfg *config.Config, args []string) error {
+	args = reorderFlags(args,
+		map[string]bool{"m": true, "model": true, "e": true, "effort": true, "n": true, "name": true, "C": true, "cwd": true, "b": true, "backend": true, "f": true, "context-file": true, "t": true, "timeout": true},
+		map[string]bool{"bg": true, "worktree": true, "stdin": true, "json": true},
+	)
 
 	fs := flag.NewFlagSet("spawn", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
@@ -149,13 +183,11 @@ func cmdSpawn(cfg *config.Config, args []string) error {
 		return err
 	}
 	rest := fs.Args()
-	if brandArg == "" {
-		if len(rest) < 1 {
-			return fmt.Errorf("usage: relay spawn <agent> [flags] [prompt...]")
-		}
-		brandArg = rest[0]
-		rest = rest[1:]
+	if len(rest) < 1 {
+		return fmt.Errorf("usage: relay spawn <agent> [flags] [prompt...]")
 	}
+	brandArg := rest[0]
+	rest = rest[1:]
 
 	brand, err := config.NormalizeBrand(brandArg)
 	if err != nil {
@@ -209,11 +241,10 @@ func cmdSpawn(cfg *config.Config, args []string) error {
 }
 
 func cmdSend(cfg *config.Config, args []string) error {
-	var name string
-	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
-		name = args[0]
-		args = args[1:]
-	}
+	args = reorderFlags(args,
+		map[string]bool{"f": true, "context-file": true, "t": true, "timeout": true},
+		map[string]bool{"bg": true, "stdin": true, "json": true},
+	)
 
 	fs := flag.NewFlagSet("send", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
@@ -229,13 +260,11 @@ func cmdSend(cfg *config.Config, args []string) error {
 		return err
 	}
 	rest := fs.Args()
-	if name == "" {
-		if len(rest) < 1 {
-			return fmt.Errorf("usage: relay send <name> [flags] [prompt...]")
-		}
-		name = rest[0]
-		rest = rest[1:]
+	if len(rest) < 1 {
+		return fmt.Errorf("usage: relay send <name> [flags] [prompt...]")
 	}
+	name := rest[0]
+	rest = rest[1:]
 
 	prompt, err := resolvePrompt(rest, *stdinFlag, os.Stdin, isStdinTTY)
 	if err != nil {
@@ -571,33 +600,40 @@ func cmdKill(args []string) error {
 	}
 
 	var results []*backend.KillResult
+	var errs []string
 	for _, name := range rest {
 		info, err := backend.KillWithInfo(name)
 		if err != nil {
-			return err
+			errs = append(errs, fmt.Sprintf("%s: %v", name, err))
+			continue
 		}
 		results = append(results, info)
 	}
 	if *jsonFlag {
-		if len(results) == 1 {
-			return printJSON(results[0])
+		if len(results) == 1 && len(errs) == 0 {
+			_ = printJSON(results[0])
+		} else {
+			_ = printJSON(results)
 		}
-		return printJSON(results)
-	}
-	for _, info := range results {
-		fmt.Printf("Killed %s\n", info.Name)
-		if info.WorktreeRemoved {
-			if info.WorktreeBranch != "" {
-				fmt.Printf("  worktree removed (%s)\n", info.WorktreeBranch)
-			} else {
-				fmt.Println("  worktree removed")
+	} else {
+		for _, info := range results {
+			fmt.Printf("Killed %s\n", info.Name)
+			if info.WorktreeRemoved {
+				if info.WorktreeBranch != "" {
+					fmt.Printf("  worktree removed (%s)\n", info.WorktreeBranch)
+				} else {
+					fmt.Println("  worktree removed")
+				}
+			} else if info.WorktreeKept {
+				fmt.Printf("  worktree kept: branch %s at %s\n", info.WorktreeBranch, info.WorktreePath)
 			}
-		} else if info.WorktreeKept {
-			fmt.Printf("  worktree kept: branch %s at %s\n", info.WorktreeBranch, info.WorktreePath)
+			if info.Note != "" {
+				fmt.Printf("  note: %s\n", info.Note)
+			}
 		}
-		if info.Note != "" {
-			fmt.Printf("  note: %s\n", info.Note)
-		}
+	}
+	if len(errs) > 0 {
+		return fmt.Errorf("failed to kill: %s", strings.Join(errs, "; "))
 	}
 	return nil
 }
