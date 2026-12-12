@@ -362,7 +362,10 @@ func KillWithInfo(name string) (*KillResult, error) {
 		_ = killHC(sess.TerminalID)
 	}
 	if sess.TranscriptPath != "" {
-		_ = os.Remove(sess.TranscriptPath)
+		// Only remove relay-managed private transcripts (e.g. pi); never delete CLI-owned histories (e.g. codex).
+		if tdir, err := state.TranscriptsDir(); err == nil && strings.HasPrefix(sess.TranscriptPath, tdir+string(os.PathSeparator)) {
+			_ = os.Remove(sess.TranscriptPath)
+		}
 	}
 	if err := state.Delete(name); err != nil {
 		return nil, err

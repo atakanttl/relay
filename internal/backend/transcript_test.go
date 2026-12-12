@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestParsePiTranscriptFile(t *testing.T) {
@@ -54,6 +55,47 @@ func TestParseClaudeTranscriptFile(t *testing.T) {
 		t.Fatalf("unexpected reply: %q", reply)
 	}
 	if u.InputTokens != 180 || u.OutputTokens != 50 {
+		t.Fatalf("unexpected usage: %+v", u)
+	}
+}
+
+func TestFindAndParseCodexTranscriptFile(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	workDir := filepath.Join(home, "proj")
+	if err := os.MkdirAll(workDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now()
+	sessDir := filepath.Join(home, ".codex", "sessions", now.Format("2006"), now.Format("01"), now.Format("02"))
+	if err := os.MkdirAll(sessDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	rolloutPath := filepath.Join(sessDir, "rollout-2026-12-12T18-00-00-codex-uuid-1.jsonl")
+	content := `{"type":"session_meta","payload":{"session_id":"codex-uuid-1","cwd":"` + workDir + `"}}
+{"type":"event_msg","payload":{"type":"task_complete","last_agent_message":"Turn 1 reply"}}
+{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":1200,"output_tokens":45}}}}
+{"type":"event_msg","payload":{"type":"task_complete","last_agent_message":"Turn 2 final reply"}}
+`
+	if err := os.WriteFile(rolloutPath, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	foundPath, foundSID := findCodexTranscript(workDir, now.Add(-1*time.Second), "codex-test")
+	if foundPath != rolloutPath || foundSID != "codex-uuid-1" {
+		t.Fatalf("findCodexTranscript = (%q, %q), want (%q, %q)", foundPath, foundSID, rolloutPath, "codex-uuid-1")
+	}
+
+	reply, u, ok := parseCodexTranscriptFile(foundPath)
+	if !ok {
+		t.Fatalf("expected ok=true")
+	}
+	if reply != "Turn 2 final reply" {
+		t.Fatalf("reply = %q, want %q", reply, "Turn 2 final reply")
+	}
+	if u.InputTokens != 1200 || u.OutputTokens != 45 {
 		t.Fatalf("unexpected usage: %+v", u)
 	}
 }

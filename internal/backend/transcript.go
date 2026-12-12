@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
+	"time"
 
 	"github.com/atakanttl/relay/internal/state"
 )
@@ -47,8 +49,222 @@ func readStructuredReply(sess *state.Session) (string, turnUsage, bool) {
 				return parseClaudeTranscriptFile(p)
 			}
 		}
+	case "codex":
+		if sess.TranscriptPath == "" {
+			if p, sid := findCodexTranscript(sess.CWD, sess.CreatedAt, sess.Name); p != "" {
+				sess.TranscriptPath = p
+				if sid != "" {
+					sess.SessionID = sid
+				}
+			}
+		}
+		if sess.TranscriptPath != "" {
+			return parseCodexTranscriptFile(sess.TranscriptPath)
+		}
 	}
 	return "", turnUsage{}, false
+}
+
+func findCodexTranscript(cwd string, createdAt time.Time, selfName string) (string, string) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", ""
+	}
+	sessionsRoot := filepath.Join(home, ".codex", "sessions")
+
+	// Collect transcript paths already claimed by other active relay sessions.
+	claimed := map[string]bool{}
+	if st, err := state.Load(); err == nil {
+		for _, s := range st.Sessions {
+			if s.Name != selfName && s.TranscriptPath != "" {
+				claimed[s.TranscriptPath] = true
+			}
+		}
+	}
+
+	wantCWD := normalizePath(cwd)
+	// Check today's and yesterday's date directories (both local and UTC to handle midnight boundary).
+	ref := createdAt
+	if ref.IsZero() {
+		ref = time.Now()
+	}
+	dateDirs := map[string]bool{}
+	for _, t := range []time.Time{ref, ref.UTC(), time.Now(), time.Now().UTC(), ref.Add(-24 * time.Hour)} {
+		d := filepath.Join(sessionsRoot, t.Format("2006"), t.Format("01"), t.Format("02"))
+		dateDirs[d] = true
+	}
+
+	type candidate struct {
+		path      string
+		sessionID string
+		modTime   time.Time
+	}
+	var cands []candidate
+	minTime := ref.Add(-10 * time.Second)
+
+	for dir := range dateDirs {
+		matches, err := filepath.Glob(filepath.Join(dir, "rollout-*.jsonl"))
+		if err != nil {
+			continue
+		}
+		for _, p := range matches {
+			if claimed[p] {
+				continue
+			}
+			info, err := os.Stat(p)
+			if err != nil || info.ModTime().Before(minTime) {
+				continue
+			}
+			metaCWD, sid := readCodexSessionMeta(p)
+			if wantCWD != "" && metaCWD != "" && normalizePath(metaCWD) != wantCWD {
+				continue
+			}
+			cands = append(cands, candidate{path: p, sessionID: sid, modTime: info.ModTime()})
+		}
+	}
+	if len(cands) == 0 {
+		return "", ""
+	}
+	sort.Slice(cands, func(i, j int) bool {
+		return cands[i].modTime.After(cands[j].modTime)
+	})
+	return cands[0].path, cands[0].sessionID
+}
+
+func normalizePath(p string) string {
+	if p == "" {
+		return ""
+	}
+	if real, err := filepath.EvalSymlinks(p); err == nil {
+		return filepath.Clean(real)
+	}
+	return filepath.Clean(p)
+}
+
+func readCodexSessionMeta(path string) (cwd, sessionID string) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", ""
+	}
+	defer func() { _ = f.Close() }()
+
+	scanner := bufio.NewScanner(f)
+	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+	for i := 0; i < 5 && scanner.Scan(); i++ {
+		line := strings.TrimSpace(scanner.Text())
+		if !strings.HasPrefix(line, "{") {
+			continue
+		}
+		var entry struct {
+			Type    string `json:"type"`
+			Payload struct {
+				CWD       string `json:"cwd"`
+				SessionID string `json:"session_id"`
+				ID        string `json:"id"`
+			} `json:"payload"`
+		}
+		if err := json.Unmarshal([]byte(line), &entry); err != nil {
+			continue
+		}
+		if entry.Type == "session_meta" {
+			sid := entry.Payload.SessionID
+			if sid == "" {
+				sid = entry.Payload.ID
+			}
+			return entry.Payload.CWD, sid
+		}
+	}
+	return "", ""
+}
+
+func parseCodexTranscriptFile(path string) (string, turnUsage, bool) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", turnUsage{}, false
+	}
+	defer func() { _ = f.Close() }()
+
+	var lastMsg string
+	var fallbackMsg string
+	var totalUsage turnUsage
+
+	scanner := bufio.NewScanner(f)
+	scanner.Buffer(make([]byte, 0, 64*1024), 8*1024*1024)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if !strings.HasPrefix(line, "{") {
+			continue
+		}
+		var entry struct {
+			Type    string          `json:"type"`
+			Payload json.RawMessage `json:"payload"`
+		}
+		if err := json.Unmarshal([]byte(line), &entry); err != nil {
+			continue
+		}
+
+		switch entry.Type {
+		case "event_msg":
+			var ev struct {
+				Type             string `json:"type"`
+				LastAgentMessage string `json:"last_agent_message"`
+				Info             *struct {
+					TotalTokenUsage *struct {
+						InputTokens  int `json:"input_tokens"`
+						OutputTokens int `json:"output_tokens"`
+					} `json:"total_token_usage"`
+				} `json:"info"`
+			}
+			if err := json.Unmarshal(entry.Payload, &ev); err != nil {
+				continue
+			}
+			switch ev.Type {
+			case "task_complete":
+				if msg := strings.TrimSpace(ev.LastAgentMessage); msg != "" {
+					lastMsg = msg
+				}
+			case "token_count":
+				if ev.Info != nil && ev.Info.TotalTokenUsage != nil {
+					totalUsage.InputTokens = ev.Info.TotalTokenUsage.InputTokens
+					totalUsage.OutputTokens = ev.Info.TotalTokenUsage.OutputTokens
+				}
+			}
+		case "response_item":
+			var item struct {
+				Type    string `json:"type"`
+				Role    string `json:"role"`
+				Content []struct {
+					Type string `json:"type"`
+					Text string `json:"text"`
+				} `json:"content"`
+			}
+			if err := json.Unmarshal(entry.Payload, &item); err != nil {
+				continue
+			}
+			if item.Type == "message" && item.Role == "assistant" {
+				var parts []string
+				for _, c := range item.Content {
+					if c.Type == "output_text" || c.Type == "text" {
+						if txt := strings.TrimSpace(c.Text); txt != "" {
+							parts = append(parts, txt)
+						}
+					}
+				}
+				if len(parts) > 0 {
+					fallbackMsg = strings.Join(parts, "\n\n")
+				}
+			}
+		}
+	}
+
+	reply := lastMsg
+	if reply == "" {
+		reply = fallbackMsg
+	}
+	if reply == "" {
+		return "", totalUsage, false
+	}
+	return reply, totalUsage, true
 }
 
 func findClaudeTranscript(sessionID string) string {
