@@ -3,6 +3,7 @@ package sync
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -81,5 +82,45 @@ func TestFetchClaudeModels(t *testing.T) {
 	lvls, exists := levels["claude-haiku-4-5-20251001"]
 	if !exists || len(lvls) != 0 {
 		t.Fatalf("expected explicit empty slice for legacy haiku, got exists=%v lvls=%v", exists, lvls)
+	}
+}
+
+func TestPiModelLevels(t *testing.T) {
+	str := func(s string) *string { return &s }
+	cases := []struct {
+		name string
+		m    piRPCModel
+		want []string
+	}{
+		{"no reasoning", piRPCModel{Reasoning: false}, []string{}},
+		{"default map", piRPCModel{Reasoning: true}, []string{"off", "minimal", "low", "medium", "high"}},
+		{"neon-like", piRPCModel{Reasoning: true, ThinkingLevelMap: map[string]*string{
+			"off": nil, "minimal": nil, "low": str("low"), "medium": str("medium"), "high": str("high"), "xhigh": str("xhigh"), "max": nil,
+		}}, []string{"low", "medium", "high", "xhigh"}},
+		{"opt-in max", piRPCModel{Reasoning: true, ThinkingLevelMap: map[string]*string{"max": str("max")}},
+			[]string{"off", "minimal", "low", "medium", "high", "max"}},
+	}
+	for _, c := range cases {
+		got := piModelLevels(c.m)
+		if strings.Join(got, ",") != strings.Join(c.want, ",") || got == nil {
+			t.Errorf("%s: got %v, want %v", c.name, got, c.want)
+		}
+	}
+}
+
+func TestAgyModelLevels(t *testing.T) {
+	levels := agyModelLevels([]string{
+		"gemini-4-neon-high", "gemini-4-neon-xhigh", "gemini-4-neon-medium", "gemini-4-neon-low",
+		"gemini-4-carbon-medium", "gemini-4-carbon-high", "gemini-4-carbon-low",
+		"gemini-pro-orchestrator-neon", "gemini-pro-orchestrator",
+	})
+	if got := strings.Join(levels["gemini-4-neon-high"], ","); got != "low,medium,high,xhigh" {
+		t.Fatalf("neon levels = %q", got)
+	}
+	if got := strings.Join(levels["gemini-4-carbon-low"], ","); got != "low,medium,high" {
+		t.Fatalf("carbon levels = %q", got)
+	}
+	if _, ok := levels["gemini-pro-orchestrator"]; ok {
+		t.Fatalf("unsuffixed model should fall back to brand levels")
 	}
 }

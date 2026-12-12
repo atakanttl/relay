@@ -49,8 +49,14 @@ func All(cfg *config.Config) ([]BrandResult, *config.Config, error) {
 
 		switch brand {
 		case "pi":
-			source = "pi --list-models"
-			models, err = fetchPiModels(b.Command)
+			source = "pi --mode rpc"
+			models, modelLevels, err = fetchPiModelsRPC(b.Command)
+			if err != nil {
+				// Fall back to the plain listing (no per-model thinking levels).
+				source = "pi --list-models"
+				modelLevels = nil
+				models, err = fetchPiModels(b.Command)
+			}
 		case "codex":
 			source = "codex models_cache.json"
 			models, modelLevels, err = fetchCodexModels()
@@ -63,6 +69,9 @@ func All(cfg *config.Config) ([]BrandResult, *config.Config, error) {
 		case "agy":
 			source = "agy models"
 			models, err = fetchAgyModels(b.Command)
+			if err == nil {
+				modelLevels = agyModelLevels(models)
+			}
 		default:
 			continue
 		}
@@ -135,6 +144,10 @@ func All(cfg *config.Config) ([]BrandResult, *config.Config, error) {
 }
 
 func runSyncCommand(timeout time.Duration, bin string, args ...string) ([]byte, error) {
+	return runSyncCommandStdin(timeout, "", bin, args...)
+}
+
+func runSyncCommandStdin(timeout time.Duration, stdin, bin string, args ...string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
@@ -150,6 +163,9 @@ func runSyncCommand(timeout time.Duration, bin string, args ...string) ([]byte, 
 	var stdoutBuf, stderrBuf bytes.Buffer
 	cmd.Stdout = &stdoutBuf
 	cmd.Stderr = &stderrBuf
+	if stdin != "" {
+		cmd.Stdin = strings.NewReader(stdin)
+	}
 
 	if err := cmd.Run(); err != nil {
 		if ctx.Err() == context.DeadlineExceeded {
@@ -429,4 +445,138 @@ func fetchPiModels(bin string) ([]string, error) {
 		return nil, fmt.Errorf("no models returned by %s --list-models", bin)
 	}
 	return out, nil
+}
+
+// piThinkingOrder is pi's canonical thinking-level order.
+var piThinkingOrder = []string{"off", "minimal", "low", "medium", "high", "xhigh", "max"}
+
+type piRPCModel struct {
+	ID               string             `json:"id"`
+	Provider         string             `json:"provider"`
+	Reasoning        bool               `json:"reasoning"`
+	ThinkingLevelMap map[string]*string `json:"thinkingLevelMap"`
+}
+
+// piModelLevels mirrors pi's level availability rules: off..high are offered
+// unless mapped to null; xhigh/max are opt-in and only offered when mapped to a string.
+// Models without reasoning support get an explicit empty slice (no effort).
+func piModelLevels(m piRPCModel) []string {
+	if !m.Reasoning {
+		return []string{}
+	}
+	out := []string{}
+	for _, lvl := range piThinkingOrder {
+		v, present := m.ThinkingLevelMap[lvl]
+		switch lvl {
+		case "xhigh", "max":
+			if present && v != nil {
+				out = append(out, lvl)
+			}
+		default:
+			if !present || v != nil {
+				out = append(out, lvl)
+			}
+		}
+	}
+	return out
+}
+
+// fetchPiModelsRPC queries pi's RPC mode for full model metadata, including
+// per-model thinking levels. pi exits once stdin is closed.
+func fetchPiModelsRPC(bin string) ([]string, map[string][]string, error) {
+	if bin == "" {
+		bin = "pi"
+	}
+	raw, err := runSyncCommandStdin(20*time.Second, `{"type":"get_available_models"}`+"\n", bin, "--mode", "rpc", "--no-session")
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "{") {
+			continue
+		}
+		var resp struct {
+			Type    string `json:"type"`
+			Command string `json:"command"`
+			Success bool   `json:"success"`
+			Error   string `json:"error"`
+			Data    struct {
+				Models []piRPCModel `json:"models"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal([]byte(line), &resp); err != nil {
+			continue
+		}
+		if resp.Type != "response" || resp.Command != "get_available_models" {
+			continue
+		}
+		if !resp.Success {
+			return nil, nil, fmt.Errorf("pi rpc get_available_models failed: %s", resp.Error)
+		}
+		seen := map[string]bool{}
+		var out []string
+		levels := map[string][]string{}
+		for _, m := range resp.Data.Models {
+			if strings.TrimSpace(m.ID) == "" || strings.TrimSpace(m.Provider) == "" {
+				continue
+			}
+			id := m.Provider + "/" + m.ID
+			if seen[id] {
+				continue
+			}
+			seen[id] = true
+			out = append(out, id)
+			levels[id] = piModelLevels(m)
+		}
+		if len(out) == 0 {
+			return nil, nil, fmt.Errorf("no models returned by %s rpc", bin)
+		}
+		return out, levels, nil
+	}
+	return nil, nil, fmt.Errorf("no get_available_models response from %s rpc", bin)
+}
+
+// agyEffortOrder lists the effort suffixes agy encodes in model IDs, in ascending order.
+var agyEffortOrder = []string{"none", "minimal", "low", "medium", "high", "xhigh", "max"}
+
+// agyModelLevels derives per-model effort levels from agy's variant naming
+// (e.g. gemini-4-neon-{low,medium,high,xhigh}): every variant of a family gets
+// the set of effort suffixes that family actually offers. Models without an
+// effort suffix are left out so they fall back to the brand-wide levels.
+func agyModelLevels(models []string) map[string][]string {
+	split := func(m string) (string, string) {
+		for _, e := range agyEffortOrder {
+			if strings.HasSuffix(m, "-"+e) {
+				return strings.TrimSuffix(m, "-"+e), e
+			}
+		}
+		return "", ""
+	}
+	families := map[string]map[string]bool{}
+	for _, m := range models {
+		base, eff := split(m)
+		if base == "" {
+			continue
+		}
+		if families[base] == nil {
+			families[base] = map[string]bool{}
+		}
+		families[base][eff] = true
+	}
+	levels := map[string][]string{}
+	for _, m := range models {
+		base, _ := split(m)
+		if base == "" {
+			continue
+		}
+		var lvls []string
+		for _, e := range agyEffortOrder {
+			if families[base][e] {
+				lvls = append(lvls, e)
+			}
+		}
+		levels[m] = lvls
+	}
+	return levels
 }
