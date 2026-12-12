@@ -2,8 +2,10 @@ package tui
 
 import (
 	"fmt"
+	"os/exec"
 	"sort"
 	"strings"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
@@ -138,10 +140,11 @@ func Run(cfg *config.Config) error {
 }
 
 func newModel(cfg *config.Config) Model {
-	st, _ := state.Load()
-	var sessions []*state.Session
-	if st != nil {
-		sessions = st.List()
+	sessions, err := backend.Reconcile()
+	if err != nil {
+		if st, loadErr := state.Load(); loadErr == nil && st != nil {
+			sessions = st.List()
+		}
 	}
 	return Model{
 		cfg:      cfg,
@@ -186,12 +189,12 @@ func (m Model) currentBrandItems() []listItem {
 }
 
 func (m *Model) reloadSessions() {
-	st, err := state.Load()
+	sessions, err := backend.Reconcile()
 	if err != nil {
 		m.setErr(err.Error())
 		return
 	}
-	m.sessions = st.List()
+	m.sessions = sessions
 	if m.sessionIdx >= len(m.sessions) && len(m.sessions) > 0 {
 		m.sessionIdx = len(m.sessions) - 1
 	}
@@ -212,6 +215,11 @@ func (m *Model) setErr(msg string) {
 
 type syncDoneMsg struct {
 	results []modelsync.BrandResult
+}
+
+type attachDoneMsg struct {
+	name string
+	err  error
 }
 
 func runSyncCmd(cfg *config.Config) tea.Cmd {
@@ -242,6 +250,15 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			summary += " · " + strings.Join(errParts, ", ")
 		}
 		m.setStatus(summary)
+		return m, nil
+
+	case attachDoneMsg:
+		m.reloadSessions()
+		if msg.err != nil {
+			m.setErr(fmt.Sprintf("Attach %s: %v", msg.name, msg.err))
+		} else {
+			m.setStatus(fmt.Sprintf("Detached from %s", msg.name))
+		}
 		return m, nil
 
 	case tea.KeyMsg:
@@ -477,13 +494,49 @@ func (m Model) handleSessionsKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "r":
 		m.reloadSessions()
 		m.setStatus("Refreshed sessions")
+	case "a":
+		if len(m.sessions) > 0 && m.sessionIdx < len(m.sessions) {
+			sel := m.sessions[m.sessionIdx]
+			if sel.Backend != "hc" || sel.TerminalID == "" {
+				m.setErr(fmt.Sprintf("%s is a %s session (no interactive terminal to attach)", sel.Name, sel.Backend))
+				return m, nil
+			}
+			if sel.Status == "exited" {
+				m.setErr(fmt.Sprintf("%s has exited (cannot attach)", sel.Name))
+				return m, nil
+			}
+			return m, tea.ExecProcess(exec.Command("hc", "attach", sel.TerminalID), func(err error) tea.Msg {
+				return attachDoneMsg{name: sel.Name, err: err}
+			})
+		}
+	case "p":
+		pruned, err := backend.Prune()
+		if err != nil {
+			m.setErr(err.Error())
+		} else if len(pruned) == 0 {
+			m.setStatus("No exited sessions to prune")
+		} else {
+			m.setStatus(fmt.Sprintf("Pruned %d exited session(s): %s", len(pruned), strings.Join(pruned, ", ")))
+		}
+		m.reloadSessions()
 	case "x", "d":
 		if len(m.sessions) > 0 && m.sessionIdx < len(m.sessions) {
 			name := m.sessions[m.sessionIdx].Name
-			if err := backend.Kill(name); err != nil {
+			info, err := backend.KillWithInfo(name)
+			if err != nil {
 				m.setErr(err.Error())
 			} else {
-				m.setStatus(fmt.Sprintf("Killed %s", name))
+				status := fmt.Sprintf("Killed %s", name)
+				if info != nil {
+					if info.Note != "" {
+						status += " · " + info.Note
+					} else if info.WorktreeKept {
+						status += fmt.Sprintf(" · worktree kept: %s (%s)", info.WorktreeBranch, info.WorktreePath)
+					} else if info.WorktreeRemoved {
+						status += " · worktree removed"
+					}
+				}
+				m.setStatus(status)
 			}
 			m.reloadSessions()
 		}
@@ -542,7 +595,7 @@ func (m Model) View() string {
 	if m.activeTab == tabModels {
 		b.WriteString(helpStyle.Render("↑/↓ move · ←/→ pane · enter set default · e model effort · m add model · a add alias · d delete · s sync · tab sessions · q quit"))
 	} else {
-		b.WriteString(helpStyle.Render("↑/↓ move · x kill selected · K kill all · r refresh · tab models · q quit"))
+		b.WriteString(helpStyle.Render("↑/↓ move · a attach · x kill selected · p prune · K kill all · r refresh · tab models · q quit"))
 	}
 
 	return b.String()
@@ -695,8 +748,27 @@ func (m Model) viewSessions() string {
 			cursor = "▸ "
 			name = selectedRowStyle.Render(s.Name)
 		}
-		meta := dimStyle.Render(fmt.Sprintf("[%s · %s · %s · turns:%d]", s.Brand, s.Model, s.Backend, s.Turns))
-		b.WriteString(fmt.Sprintf("%s%s  %s\n", cursor, name, meta))
+		statusBadge := ""
+		switch s.Status {
+		case "alive":
+			statusBadge = selectedRowStyle.Render("● alive") + " "
+		case "exited":
+			statusBadge = errStyle.Render("○ exited") + " "
+		}
+		metaParts := []string{
+			s.Brand,
+			s.Model,
+			s.Backend,
+			fmt.Sprintf("turns:%d", s.Turns),
+		}
+		if stats := formatTUIStats(s); stats != "" {
+			metaParts = append(metaParts, stats)
+		}
+		if s.WorktreeBranch != "" {
+			metaParts = append(metaParts, "wt:"+s.WorktreeBranch)
+		}
+		meta := dimStyle.Render("[" + strings.Join(metaParts, " · ") + "]")
+		b.WriteString(fmt.Sprintf("%s%s%s  %s\n", cursor, statusBadge, name, meta))
 	}
 
 	if m.sessionIdx < len(m.sessions) {
@@ -713,4 +785,41 @@ func (m Model) viewSessions() string {
 	}
 
 	return focusedBoxStyle.Width(width).Render(b.String())
+}
+
+func formatTUIDurationMs(ms int64) string {
+	if ms <= 0 {
+		return ""
+	}
+	if ms < 1000 {
+		return fmt.Sprintf("%dms", ms)
+	}
+	if ms < 60000 {
+		return fmt.Sprintf("%.1fs", float64(ms)/1000.0)
+	}
+	d := time.Duration(ms) * time.Millisecond
+	return d.Round(time.Second).String()
+}
+
+func formatTUIStats(s *state.Session) string {
+	if s == nil {
+		return ""
+	}
+	var parts []string
+	if s.LastDurationMs > 0 {
+		dur := formatTUIDurationMs(s.LastDurationMs)
+		if s.TotalDurationMs > s.LastDurationMs {
+			dur += "/" + formatTUIDurationMs(s.TotalDurationMs)
+		}
+		parts = append(parts, dur)
+	} else if s.TotalDurationMs > 0 {
+		parts = append(parts, formatTUIDurationMs(s.TotalDurationMs))
+	}
+	if s.InputTokens > 0 || s.OutputTokens > 0 {
+		parts = append(parts, fmt.Sprintf("tok:%d/%d", s.InputTokens, s.OutputTokens))
+	}
+	if s.CostUSD > 0 {
+		parts = append(parts, fmt.Sprintf("$%.3f", s.CostUSD))
+	}
+	return strings.Join(parts, " ")
 }

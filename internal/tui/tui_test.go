@@ -1,0 +1,99 @@
+package tui
+
+import (
+	"strings"
+	"testing"
+
+	tea "github.com/charmbracelet/bubbletea"
+
+	"relay/internal/config"
+	"relay/internal/state"
+)
+
+func TestViewSessionsStatusStatsAndWorktree(t *testing.T) {
+	m := Model{
+		cfg:       config.DefaultConfig(),
+		activeTab: tabSessions,
+		sessions: []*state.Session{
+			{
+				Name:           "pi-1234",
+				Brand:          "pi",
+				Model:          "claude-sonnet-5-5",
+				Backend:        "hc",
+				Status:         "alive",
+				TerminalID:     "t1",
+				Turns:          2,
+				LastDurationMs: 1400,
+				InputTokens:    500,
+				OutputTokens:   120,
+				CostUSD:        0.012,
+				WorktreeBranch: "relay/pi-1234",
+			},
+			{
+				Name:    "codex-5678",
+				Brand:   "codex",
+				Model:   "gpt-6.2-sol",
+				Backend: "headless",
+				Status:  "exited",
+				Turns:   1,
+			},
+		},
+	}
+
+	view := m.View()
+	for _, want := range []string{
+		"alive",
+		"exited",
+		"1.4s",
+		"tok:500/120",
+		"$0.012",
+		"wt:relay/pi-1234",
+		"a attach",
+		"p prune",
+	} {
+		if !strings.Contains(view, want) {
+			t.Errorf("expected view to contain %q\nview:\n%s", want, view)
+		}
+	}
+}
+
+func TestHandleSessionsKeyAttachGuards(t *testing.T) {
+	m := Model{
+		cfg:       config.DefaultConfig(),
+		activeTab: tabSessions,
+		sessions: []*state.Session{
+			{
+				Name:    "hl-1",
+				Backend: "headless",
+				Status:  "alive",
+			},
+			{
+				Name:       "hc-dead",
+				Backend:    "hc",
+				TerminalID: "t99",
+				Status:     "exited",
+			},
+		},
+	}
+
+	// Headless session -> clear error message
+	next, cmd := m.handleSessionsKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'a'}})
+	if cmd != nil {
+		t.Fatal("expected nil cmd when attaching to headless session")
+	}
+	nm := next.(Model)
+	if !nm.statusErr || !strings.Contains(nm.statusMsg, "headless") {
+		t.Fatalf("expected headless attach error, got err=%v msg=%q", nm.statusErr, nm.statusMsg)
+	}
+
+	// Exited hc session -> clear error message
+	nm.sessionIdx = 1
+	next2, cmd2 := nm.handleSessionsKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'a'}})
+	if cmd2 != nil {
+		t.Fatal("expected nil cmd when attaching to exited session")
+	}
+	nm2 := next2.(Model)
+	if !nm2.statusErr || !strings.Contains(nm2.statusMsg, "exited") {
+		t.Fatalf("expected exited attach error, got err=%v msg=%q", nm2.statusErr, nm2.statusMsg)
+	}
+}
