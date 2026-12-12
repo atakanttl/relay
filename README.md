@@ -1,6 +1,6 @@
 # relay
 
-Small Go CLI + TUI to spawn and talk to persistent subagents across **Pi**, **Codex**, **Claude Code**, **Antigravity (`agy`)**, and **OpenCode Go** using your existing CLI logins.
+Small Go CLI + TUI to spawn and talk to persistent subagents across **Pi**, **Codex**, **Claude Code**, **Antigravity (`agy`)**, and **OpenCode** using your existing CLI logins.
 
 Built mainly for switching/delegating across multiple subscriptions (especially from Pi) without throwing away context between follow-up turns.
 

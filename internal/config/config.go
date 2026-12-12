@@ -156,7 +156,7 @@ func DefaultConfig() *Config {
 				},
 			},
 			"opencode": {
-				DisplayName:  "OpenCode Go",
+				DisplayName:  "OpenCode",
 				Command:      opencodeBin,
 				Default:      "opencode-go/glm-5.3",
 				EffortLevels: []string{"low", "medium", "high"},

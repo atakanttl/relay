@@ -1,16 +1,16 @@
 ---
 name: relay
-description: Spawn and converse with on-demand persistent coding subagents across Pi (any configured model/provider), Codex, Claude Code, Antigravity/Gemini, and OpenCode Go via the `relay` CLI. Use whenever the user asks to spawn, call, or delegate to a different agent brand than the current harness (e.g. "spawn an opencode / claude / codex / gemini / pi subagent"), OR when running in Pi (which has no built-in subagents) and the user asks to spawn a subagent or switch models. If running in a harness with native subagents (Claude Code, Codex, Antigravity) and the user does NOT name a different brand, DO NOT use this skill — use native subagents instead.
+description: Spawn and converse with on-demand persistent coding subagents across Pi (any configured model/provider), Codex, Claude Code, Antigravity/Gemini, and OpenCode via the `relay` CLI. Use whenever the user asks to spawn, call, or delegate to a different agent brand than the current harness (e.g. "spawn an opencode / claude / codex / gemini / pi subagent"), OR when running in Pi (which has no built-in subagents) and the user asks to spawn a subagent or switch models. If running in a harness with native subagents (Claude Code, Codex, Antigravity) and the user does NOT name a different brand, DO NOT use this skill — use native subagents instead.
 ---
 
 # Relay — On-Demand Cross-Agent Subagents
 
-`relay` spawns persistent subagents across **Pi** (`pi` — any provider/model configured in Pi), **Codex** (`codex`), **Claude Code** (`claude`), **Antigravity/Gemini** (`agy`), and **OpenCode Go** (`opencode`). It automatically uses Herdr (`hc`) when inside Herdr and falls back to resumable headless CLI sessions outside Herdr (e.g. Antigravity Desktop).
+`relay` spawns persistent subagents across **Pi** (`pi` — any provider/model configured in Pi), **Codex** (`codex`), **Claude Code** (`claude`), **Antigravity/Gemini** (`agy`), and **OpenCode** (`opencode`). It automatically uses Herdr (`hc`) when inside Herdr and falls back to resumable headless CLI sessions outside Herdr (e.g. Antigravity Desktop).
 
 ## 1. Routing Rule (Strict)
 - **Same brand / no brand specified (in Claude Code, Codex, Antigravity):** Do **NOT** use `relay`. Continue with your harness's native subagent process.
 - **In Pi (no native subagents):** Use `relay spawn pi -m <alias|provider/model>` when the user wants a subagent on another model without switching CLIs, or `relay spawn <brand>` if they ask for another brand's CLI explicitly.
-- **Different brand explicitly named:** ALWAYS use the `relay` CLI via your shell/bash tool (`relay spawn <brand> ...`). You DO have access to Codex, Claude Code, OpenCode Go, Antigravity/Gemini, and Pi through `relay`.
+- **Different brand explicitly named:** ALWAYS use the `relay` CLI via your shell/bash tool (`relay spawn <brand> ...`). You DO have access to Codex, Claude Code, OpenCode, Antigravity/Gemini, and Pi through `relay`.
 
 ## 2. Lifecycle: Keep Alive Until Done
 Never kill-and-respawn on a bad answer, and **do NOT auto-kill a subagent immediately after spawning it** unless the user explicitly asked you to kill it (or you have fully verified a multi-step coding task). Always tell the user the live session handle name so it isn't forgotten:
