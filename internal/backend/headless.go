@@ -207,14 +207,15 @@ func runHeadlessTurn(brandCfg config.BrandConfig, brand, model, effort, cwd, res
 		stdinData = prompt
 
 	case "agy":
-		args = []string{"-p", "--output-format", "json", "--mode", "accept-edits", "--model", model}
+		args = []string{"--output-format", "json", "--mode", "accept-edits", "--model", model}
 		if effort != "" {
 			args = append(args, "--effort", effort)
 		}
 		if resumeID != "" {
 			args = append(args, "--conversation", resumeID)
 		}
-		args = append(args, "--", prompt)
+		// agy's -p takes the prompt as its string flag value (-p=<prompt>, safe even when prompt starts with '-').
+		args = append(args, "-p="+prompt)
 
 	case "opencode":
 		modelSpec := model
