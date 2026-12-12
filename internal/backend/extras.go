@@ -1,6 +1,16 @@
 package backend
 
 import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
 	"relay/internal/config"
 	"relay/internal/state"
 )
@@ -15,10 +25,88 @@ type KillResult struct {
 	Note            string `json:"note,omitempty"`
 }
 
+type hcTerminal struct {
+	Address string `json:"address"`
+	Name    string `json:"name"`
+	State   string `json:"state"`
+	Status  string `json:"status"`
+}
+
+func parseHCLsJSON(raw []byte) ([]hcTerminal, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil, fmt.Errorf("empty hc ls output")
+	}
+	if trimmed[0] == '[' {
+		var arr []hcTerminal
+		if err := json.Unmarshal(trimmed, &arr); err != nil {
+			return nil, err
+		}
+		return arr, nil
+	}
+	var wrapper struct {
+		Terminals []hcTerminal `json:"terminals"`
+	}
+	if err := json.Unmarshal(trimmed, &wrapper); err != nil {
+		return nil, err
+	}
+	return wrapper.Terminals, nil
+}
+
+func reconcileStore(st *state.Store, terminals []hcTerminal, hcOK bool) {
+	liveSet := make(map[string]bool)
+	if hcOK {
+		for _, t := range terminals {
+			if strings.EqualFold(t.State, "live") {
+				if t.Address != "" {
+					liveSet[t.Address] = true
+				}
+				if t.Name != "" {
+					liveSet[t.Name] = true
+				}
+			}
+		}
+	}
+
+	for _, sess := range st.Sessions {
+		if sess.Backend == "hc" {
+			if !hcOK {
+				if sess.Status == "" {
+					sess.Status = "alive"
+				}
+				continue
+			}
+			if (sess.TerminalID != "" && liveSet[sess.TerminalID]) || (sess.Name != "" && liveSet[sess.Name]) {
+				sess.Status = "alive"
+			} else {
+				sess.Status = "exited"
+			}
+		} else {
+			sess.Status = "alive"
+		}
+	}
+}
+
 // Reconcile checks live hc terminals and updates each session's Status ("alive" or "exited").
 func Reconcile() ([]*state.Session, error) {
 	st, err := state.Load()
 	if err != nil {
+		return nil, err
+	}
+
+	var terminals []hcTerminal
+	var hcOK bool
+	if _, lookErr := exec.LookPath("hc"); lookErr == nil {
+		if out, err := exec.Command("hc", "ls", "--json").CombinedOutput(); err == nil {
+			if parsed, parseErr := parseHCLsJSON(out); parseErr == nil {
+				terminals = parsed
+				hcOK = true
+			}
+		}
+	}
+
+	reconcileStore(st, terminals, hcOK)
+	if err := state.Save(st); err != nil {
 		return nil, err
 	}
 	return st.List(), nil
@@ -26,23 +114,286 @@ func Reconcile() ([]*state.Session, error) {
 
 // Prune reconciles sessions and removes all exited sessions from state, returning their names.
 func Prune() ([]string, error) {
-	return nil, nil
+	if _, err := Reconcile(); err != nil {
+		return nil, err
+	}
+	st, err := state.Load()
+	if err != nil {
+		return nil, err
+	}
+	var pruned []string
+	for _, sess := range st.List() {
+		if sess.Status == "exited" {
+			pruned = append(pruned, sess.Name)
+			delete(st.Sessions, sess.Name)
+		}
+	}
+	if len(pruned) > 0 {
+		if err := state.Save(st); err != nil {
+			return nil, err
+		}
+	}
+	return pruned, nil
 }
 
 // WaitAll waits for all active hc sessions to finish their current turns and returns their latest trimmed replies.
 func WaitAll(cfg *config.Config, timeout int) ([]*TurnResult, error) {
-	return nil, nil
+	if timeout <= 0 && cfg != nil {
+		timeout = cfg.DefaultTimeout
+	}
+	args := []string{"wait", "--children", "all", "--json"}
+	if timeout > 0 {
+		args = append(args, "--timeout", strconv.Itoa(timeout))
+	}
+	out, err := exec.Command("hc", args...).CombinedOutput()
+	if err != nil {
+		return nil, fmt.Errorf("hc wait --children all failed: %w\n%s", err, strings.TrimSpace(string(out)))
+	}
+
+	st, err := state.Load()
+	if err != nil {
+		return nil, err
+	}
+
+	var results []*TurnResult
+	now := time.Now()
+	for _, sess := range st.List() {
+		if sess.Backend != "hc" || sess.Status == "exited" || sess.TerminalID == "" {
+			continue
+		}
+		screen, err := readHC(sess.TerminalID, 120)
+		if err != nil {
+			continue
+		}
+		reply := extractLatestReply(sess.Brand, screen, sess.LastPrompt)
+		sess.LastOutput = reply
+		sess.LastTurnAt = now
+		sess.Status = "alive"
+		updatePiFooterStats(sess, screen)
+		results = append(results, &TurnResult{
+			Session: sess,
+			Output:  reply,
+		})
+	}
+
+	if err := state.Save(st); err != nil {
+		return results, err
+	}
+	return results, nil
+}
+
+func parseHCWaitAnyTargets(raw []byte) []string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(trimmed, &obj); err != nil {
+		return nil
+	}
+
+	seen := make(map[string]bool)
+	var targets []string
+	add := func(s string) {
+		s = strings.TrimSpace(s)
+		if s != "" && !seen[s] {
+			seen[s] = true
+			targets = append(targets, s)
+		}
+	}
+
+	extractFromMap := func(m map[string]any) {
+		for _, k := range []string{"terminal", "address", "terminal_id", "name", "child", "winner"} {
+			switch v := m[k].(type) {
+			case string:
+				add(v)
+			case map[string]any:
+				if addr, ok := v["address"].(string); ok {
+					add(addr)
+				}
+				if nm, ok := v["name"].(string); ok {
+					add(nm)
+				}
+			}
+		}
+	}
+
+	extractFromMap(obj)
+	for _, listKey := range []string{"terminals", "children", "events"} {
+		if arr, ok := obj[listKey].([]any); ok {
+			for _, item := range arr {
+				if m, ok := item.(map[string]any); ok {
+					extractFromMap(m)
+				}
+			}
+		}
+	}
+	return targets
 }
 
 // WaitAny waits for the next active hc session to finish a turn and returns its latest trimmed reply.
 func WaitAny(cfg *config.Config, timeout int) ([]*TurnResult, error) {
-	return nil, nil
+	if timeout <= 0 && cfg != nil {
+		timeout = cfg.DefaultTimeout
+	}
+	args := []string{"wait", "--children", "any", "--json"}
+	if timeout > 0 {
+		args = append(args, "--timeout", strconv.Itoa(timeout))
+	}
+	out, err := exec.Command("hc", args...).CombinedOutput()
+	if err != nil {
+		return nil, fmt.Errorf("hc wait --children any failed: %w\n%s", err, strings.TrimSpace(string(out)))
+	}
+
+	st, err := state.Load()
+	if err != nil {
+		return nil, err
+	}
+
+	targets := parseHCWaitAnyTargets(out)
+	targetSet := make(map[string]bool, len(targets))
+	for _, t := range targets {
+		targetSet[t] = true
+	}
+
+	var results []*TurnResult
+	now := time.Now()
+	for _, sess := range st.List() {
+		if sess.Backend != "hc" || sess.TerminalID == "" {
+			continue
+		}
+		if len(targetSet) > 0 && !targetSet[sess.TerminalID] && !targetSet[sess.Name] {
+			continue
+		}
+		if len(targetSet) == 0 && sess.Status == "exited" {
+			continue
+		}
+		screen, err := readHC(sess.TerminalID, 120)
+		if err != nil {
+			continue
+		}
+		reply := extractLatestReply(sess.Brand, screen, sess.LastPrompt)
+		sess.LastOutput = reply
+		sess.LastTurnAt = now
+		sess.Status = "alive"
+		updatePiFooterStats(sess, screen)
+		results = append(results, &TurnResult{
+			Session: sess,
+			Output:  reply,
+		})
+	}
+
+	if err := state.Save(st); err != nil {
+		return results, err
+	}
+	return results, nil
+}
+
+func setupWorktree(cwd, name string) (wtPath, wtBranch, repoRoot string, err error) {
+	rootOut, err := exec.Command("git", "-C", cwd, "rev-parse", "--show-toplevel").CombinedOutput()
+	if err != nil {
+		return "", "", "", fmt.Errorf("--worktree requires a git repository (cwd %s is not in a git repo): %w\n%s", cwd, err, strings.TrimSpace(string(rootOut)))
+	}
+	repoRoot = strings.TrimSpace(string(rootOut))
+	if repoRoot == "" {
+		return "", "", "", fmt.Errorf("--worktree could not determine git repo root for %s", cwd)
+	}
+
+	wtPath = filepath.Join(filepath.Dir(repoRoot), filepath.Base(repoRoot)+"-relay-"+name)
+	wtBranch = "relay/" + name
+
+	addOut, err := exec.Command("git", "-C", repoRoot, "worktree", "add", "-b", wtBranch, wtPath).CombinedOutput()
+	if err != nil {
+		return "", "", "", fmt.Errorf("git worktree add failed: %w\n%s", err, strings.TrimSpace(string(addOut)))
+	}
+
+	preTrustPath(wtPath)
+	return wtPath, wtBranch, repoRoot, nil
 }
 
 // KillWithInfo terminates a session, handles any associated git worktree, and returns details.
 func KillWithInfo(name string) (*KillResult, error) {
-	if err := Kill(name); err != nil {
+	sess, err := state.Get(name)
+	if err != nil {
 		return nil, err
 	}
-	return &KillResult{Name: name}, nil
+	if sess.Backend == "hc" && sess.TerminalID != "" {
+		_ = killHC(sess.TerminalID)
+	}
+	if err := state.Delete(name); err != nil {
+		return nil, err
+	}
+
+	res := &KillResult{Name: name}
+	if sess.WorktreePath == "" {
+		return res, nil
+	}
+
+	wtPath := sess.WorktreePath
+	branch := sess.WorktreeBranch
+	if branch == "" {
+		branch = "relay/" + sess.Name
+	}
+	repoRoot := sess.WorktreeRepo
+	res.WorktreePath = wtPath
+	res.WorktreeBranch = branch
+
+	if _, statErr := os.Stat(wtPath); os.IsNotExist(statErr) {
+		if repoRoot != "" {
+			_ = exec.Command("git", "-C", repoRoot, "worktree", "prune").Run()
+			if err := exec.Command("git", "-C", repoRoot, "branch", "-d", branch).Run(); err == nil {
+				res.WorktreeRemoved = true
+				return res, nil
+			}
+		}
+		res.WorktreeKept = true
+		res.Note = "worktree directory already missing"
+		return res, nil
+	}
+
+	statusOut, statusErr := exec.Command("git", "-C", wtPath, "status", "--porcelain").CombinedOutput()
+	dirty := statusErr != nil || strings.TrimSpace(string(statusOut)) != ""
+
+	var commitsAhead int
+	var revErr error
+	if repoRoot != "" {
+		revOut, err := exec.Command("git", "-C", repoRoot, "rev-list", "--count", "HEAD.."+branch).CombinedOutput()
+		if err != nil {
+			revErr = err
+		} else {
+			n, parseErr := strconv.Atoi(strings.TrimSpace(string(revOut)))
+			if parseErr != nil {
+				revErr = parseErr
+			} else {
+				commitsAhead = n
+			}
+		}
+	}
+
+	if !dirty && revErr == nil && commitsAhead == 0 && repoRoot != "" {
+		if rmOut, err := exec.Command("git", "-C", repoRoot, "worktree", "remove", wtPath).CombinedOutput(); err != nil {
+			res.WorktreeKept = true
+			res.Note = fmt.Sprintf("failed to remove worktree: %s", strings.TrimSpace(string(rmOut)))
+			return res, nil
+		}
+		_ = exec.Command("git", "-C", repoRoot, "branch", "-d", branch).Run()
+		res.WorktreeRemoved = true
+		return res, nil
+	}
+
+	res.WorktreeKept = true
+	var reasons []string
+	if dirty {
+		reasons = append(reasons, "uncommitted changes")
+	}
+	if revErr != nil {
+		reasons = append(reasons, "unable to verify commit count")
+	} else if commitsAhead > 0 {
+		reasons = append(reasons, fmt.Sprintf("%d commit(s) ahead of HEAD", commitsAhead))
+	}
+	if repoRoot == "" {
+		reasons = append(reasons, "missing repository root")
+	}
+	res.Note = "worktree kept: " + strings.Join(reasons, ", ")
+	return res, nil
 }
