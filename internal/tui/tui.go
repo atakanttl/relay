@@ -2,6 +2,7 @@ package tui
 
 import (
 	"fmt"
+	"os"
 	"os/exec"
 	"sort"
 	"strings"
@@ -505,7 +506,11 @@ func (m Model) handleSessionsKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				m.setErr(fmt.Sprintf("%s has exited (cannot attach)", sel.Name))
 				return m, nil
 			}
-			return m, tea.ExecProcess(exec.Command("hc", "attach", sel.TerminalID), func(err error) tea.Msg {
+			exe, err := os.Executable()
+			if err != nil || exe == "" {
+				exe = "relay"
+			}
+			return m, tea.ExecProcess(exec.Command(exe, "attach", sel.Name), func(err error) tea.Msg {
 				return attachDoneMsg{name: sel.Name, err: err}
 			})
 		}
@@ -595,7 +600,7 @@ func (m Model) View() string {
 	if m.activeTab == tabModels {
 		b.WriteString(helpStyle.Render("↑/↓ move · ←/→ pane · enter default · e effort · m model · a alias · d del · s sync · tab sessions · q quit"))
 	} else {
-		b.WriteString(helpStyle.Render("↑/↓ move · a attach (detach: ctrl+\\ or ctrl+4) · x kill · p prune · K kill all · r refresh · tab models · q quit"))
+		b.WriteString(helpStyle.Render("↑/↓ move · a attach (detach: ctrl+q) · x kill · p prune · K kill all · r refresh · tab models · q quit"))
 	}
 
 	return b.String()

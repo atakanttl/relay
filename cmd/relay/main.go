@@ -50,6 +50,8 @@ func run(args []string) error {
 		return cmdWait(cfg, args[1:])
 	case "read":
 		return cmdRead(args[1:])
+	case "attach":
+		return cmdAttach(args[1:])
 	case "ls", "list":
 		return cmdList(args[1:])
 	case "prune":
@@ -393,6 +395,13 @@ func cmdRead(args []string) error {
 	}
 	printTurnResult(res)
 	return nil
+}
+
+func cmdAttach(args []string) error {
+	if len(args) < 1 {
+		return fmt.Errorf("usage: relay attach <name>")
+	}
+	return backend.Attach(args[0])
 }
 
 func cmdList(args []string) error {
@@ -804,11 +813,12 @@ Usage:
   relay wait --all [flags]                Wait for all active sessions
   relay wait --any [flags]                Wait for the next active session to finish
   relay read [flags] <name>               Read a session's latest output
+  relay attach <name>                     Attach to a live hc session (detach: ctrl+q or ctrl+\)
   relay ls [--json]                       List sessions with live status & stats
-  relay prune [--json]                    Remove all exited sessions from state
+  relay prune [--stale 2h] [--json]       Remove exited (and optionally stale) sessions from state
   relay kill [--json] <name>... | --all   Terminate session(s) (and clean up worktree)
   relay kill-all [--json]                 Terminate all sessions
-  relay models [--json]                   List configured brands, models, and efforts
+  relay models [--all] [--json]           List active defaults, aliases, and efforts (--all for full list)
   relay effort <brand> <model> <level>    Set or clear (none/default/clear) per-model effort
   relay sync [--json]                     Sync available models from installed CLIs
   relay config                            Print current configuration
