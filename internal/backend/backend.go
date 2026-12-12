@@ -1,0 +1,231 @@
+package backend
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"time"
+
+	"relay/internal/config"
+	"relay/internal/state"
+)
+
+// SpawnOpts configures a new subagent spawn.
+type SpawnOpts struct {
+	Brand   string // normalized brand: codex, claude, agy, opencode
+	Model   string // resolved model ID
+	Effort  string // optional effort override
+	Name    string // optional session name (auto-generated if empty)
+	CWD     string // working directory (defaults to os.Getwd)
+	Prompt  string
+	Backend string // "auto", "hc", or "headless"
+	BG      bool   // return immediately without waiting for first turn (hc backend)
+	Timeout int    // seconds
+}
+
+// SendOpts configures a follow-up turn to an existing subagent.
+type SendOpts struct {
+	Name    string
+	Prompt  string
+	BG      bool
+	Timeout int
+}
+
+// TurnResult is returned by Spawn and Send.
+type TurnResult struct {
+	Session *state.Session `json:"session"`
+	Output  string         `json:"output"`
+	Running bool           `json:"running,omitempty"`
+}
+
+// DetectBackend resolves "auto" to "hc" when running inside Herdr, else "headless".
+func DetectBackend(requested string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(requested)) {
+	case "", "auto":
+		if os.Getenv("HC_TERMINAL_ID") != "" {
+			if _, err := exec.LookPath("hc"); err == nil {
+				return "hc", nil
+			}
+		}
+		return "headless", nil
+	case "hc", "herdr":
+		if _, err := exec.LookPath("hc"); err != nil {
+			return "", fmt.Errorf("hc backend requested but `hc` binary not found in PATH")
+		}
+		return "hc", nil
+	case "headless", "cli":
+		return "headless", nil
+	default:
+		return "", fmt.Errorf("unknown backend %q (supported: auto, hc, headless)", requested)
+	}
+}
+
+var nonSlugRe = regexp.MustCompile(`[^a-z0-9_-]+`)
+
+func sanitizeName(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	s = nonSlugRe.ReplaceAllString(s, "-")
+	s = strings.Trim(s, "-_")
+	if len(s) > 32 {
+		s = s[:32]
+	}
+	return s
+}
+
+func generateName(brand string) string {
+	var b [2]byte
+	_, _ = rand.Read(b[:])
+	return fmt.Sprintf("%s-%s", brand, hex.EncodeToString(b[:]))
+}
+
+// Spawn creates a new persistent subagent session and runs its first turn.
+func Spawn(cfg *config.Config, opts SpawnOpts) (*TurnResult, error) {
+	chosenBackend, err := DetectBackend(opts.Backend)
+	if err != nil {
+		return nil, err
+	}
+
+	if opts.CWD == "" {
+		wd, err := os.Getwd()
+		if err != nil {
+			return nil, err
+		}
+		opts.CWD = wd
+	} else {
+		abs, err := filepath.Abs(opts.CWD)
+		if err != nil {
+			return nil, err
+		}
+		opts.CWD = abs
+	}
+
+	if opts.Timeout <= 0 {
+		opts.Timeout = cfg.DefaultTimeout
+	}
+
+	name := sanitizeName(opts.Name)
+	if name == "" {
+		name = generateName(opts.Brand)
+	}
+	// Ensure no collision with an existing session name.
+	if st, err := state.Load(); err == nil {
+		if _, exists := st.Sessions[name]; exists {
+			return nil, fmt.Errorf("session %q already exists (use `relay send %s ...` to continue it, or `relay kill %s` first)", name, name, name)
+		}
+	}
+	opts.Name = name
+
+	brandCfg, ok := cfg.Brands[opts.Brand]
+	if !ok {
+		return nil, fmt.Errorf("brand %q not configured", opts.Brand)
+	}
+	opts.Effort = cfg.ResolveEffort(opts.Brand, opts.Model, opts.Effort)
+
+	if chosenBackend == "hc" {
+		return spawnHC(brandCfg, opts)
+	}
+	return spawnHeadless(brandCfg, opts)
+}
+
+// Send delivers a follow-up prompt to an existing live/resumable session.
+func Send(cfg *config.Config, opts SendOpts) (*TurnResult, error) {
+	sess, err := state.Get(opts.Name)
+	if err != nil {
+		return nil, err
+	}
+	if opts.Timeout <= 0 {
+		opts.Timeout = cfg.DefaultTimeout
+	}
+	brandCfg, ok := cfg.Brands[sess.Brand]
+	if !ok {
+		return nil, fmt.Errorf("brand %q not configured", sess.Brand)
+	}
+
+	if sess.Backend == "hc" {
+		return sendHC(sess, opts)
+	}
+	return sendHeadless(brandCfg, sess, opts)
+}
+
+// Read inspects a session's latest output.
+func Read(name string, lines int) (string, *state.Session, error) {
+	sess, err := state.Get(name)
+	if err != nil {
+		return "", nil, err
+	}
+	if lines <= 0 {
+		lines = 100
+	}
+	if sess.Backend == "hc" {
+		out, err := readHC(sess.TerminalID, lines)
+		if err != nil {
+			return sess.LastOutput, sess, err
+		}
+		sess.LastOutput = out
+		_ = state.Put(sess)
+		return out, sess, nil
+	}
+	return sess.LastOutput, sess, nil
+}
+
+// Wait blocks until an hc session finishes its current turn.
+func Wait(cfg *config.Config, name string, timeout int) (string, *state.Session, error) {
+	sess, err := state.Get(name)
+	if err != nil {
+		return "", nil, err
+	}
+	if timeout <= 0 {
+		timeout = cfg.DefaultTimeout
+	}
+	if sess.Backend == "hc" {
+		if err := waitHC(sess.TerminalID, timeout); err != nil {
+			return "", sess, err
+		}
+		out, err := readHC(sess.TerminalID, 120)
+		if err != nil {
+			return "", sess, err
+		}
+		sess.LastOutput = out
+		sess.LastTurnAt = time.Now()
+		_ = state.Put(sess)
+		return out, sess, nil
+	}
+	return sess.LastOutput, sess, nil
+}
+
+// Kill terminates a session and removes it from the store.
+func Kill(name string) error {
+	sess, err := state.Get(name)
+	if err != nil {
+		return err
+	}
+	if sess.Backend == "hc" && sess.TerminalID != "" {
+		_ = killHC(sess.TerminalID)
+	}
+	return state.Delete(name)
+}
+
+// KillAll terminates all tracked sessions.
+func KillAll() ([]string, error) {
+	st, err := state.Load()
+	if err != nil {
+		return nil, err
+	}
+	var killed []string
+	for _, sess := range st.List() {
+		if sess.Backend == "hc" && sess.TerminalID != "" {
+			_ = killHC(sess.TerminalID)
+		}
+		killed = append(killed, sess.Name)
+	}
+	st.Sessions = map[string]*state.Session{}
+	if err := state.Save(st); err != nil {
+		return killed, err
+	}
+	return killed, nil
+}
