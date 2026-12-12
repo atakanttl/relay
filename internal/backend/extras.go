@@ -32,6 +32,8 @@ type hcTerminal struct {
 	Name    string            `json:"name"`
 	State   string            `json:"state"`
 	Status  string            `json:"status"`
+	Parent  string            `json:"parent,omitempty"`
+	Turn    *int              `json:"turn,omitempty"` // completed agent turns
 	Labels  map[string]string `json:"labels,omitempty"`
 }
 
@@ -64,12 +66,7 @@ func parseHCLsJSON(raw []byte) ([]hcTerminal, error) {
 }
 
 func reconcileStoreAt(st *state.Store, terminals []hcTerminal, hcOK bool, snapshotStart time.Time) {
-	liveByAddr := make(map[string]hcTerminal)
-	for _, t := range terminals {
-		if strings.EqualFold(t.State, "live") && t.Address != "" {
-			liveByAddr[t.Address] = t
-		}
-	}
+	liveByAddr := liveTerminalsByAddr(terminals)
 
 	for _, sess := range st.Sessions {
 		if sess == nil {
@@ -94,11 +91,7 @@ func reconcileStoreAt(st *state.Store, terminals []hcTerminal, hcOK bool, snapsh
 					continue
 				}
 				sess.Status = "alive"
-				if strings.EqualFold(term.Status, "working") {
-					sess.Activity = "busy"
-				} else if sess.Activity == "busy" && strings.EqualFold(term.Status, "idle") {
-					sess.Activity = "idle"
-				}
+				applyHCActivity(sess, term)
 			} else {
 				sess.Status = "exited"
 			}
@@ -149,7 +142,7 @@ func Prune() ([]*KillResult, error) {
 }
 
 // PruneOlderThan removes all exited sessions, plus (if maxIdle > 0) any IDLE live sessions
-// idle longer than maxIdle. Active ("starting", "busy", "attached") sessions are never pruned.
+// idle longer than maxIdle. Active ("starting", "busy", "blocked", "attached") sessions are never pruned.
 func PruneOlderThan(maxIdle time.Duration) ([]*KillResult, error) {
 	if _, err := Reconcile(); err != nil {
 		return nil, err
@@ -166,7 +159,7 @@ func PruneOlderThan(maxIdle time.Duration) ([]*KillResult, error) {
 			continue
 		}
 		// Never prune a session that is starting, running a turn, or interactively attached.
-		if sess.Activity == "starting" || sess.Activity == "busy" || sess.Activity == "attached" {
+		if sess.Activity == "starting" || sess.Activity == "busy" || sess.Activity == "blocked" || sess.Activity == "attached" {
 			continue
 		}
 		if maxIdle > 0 {
@@ -191,6 +184,7 @@ func matchesCallerScope(sess *state.Session, callerID string) bool {
 
 // WaitAll waits for all active hc sessions spawned by this caller to finish their current turns
 // and returns their latest replies (capturing outside the state lock).
+// timeout <= 0 blocks until done; on expiry the error wraps ErrStillRunning.
 func WaitAll(cfg *config.Config, timeout int) ([]*TurnResult, error) {
 	if _, err := exec.LookPath("hc"); err != nil {
 		return nil, fmt.Errorf("`relay wait --all` requires Herdr (`hc` binary not found in PATH)")
@@ -198,9 +192,6 @@ func WaitAll(cfg *config.Config, timeout int) ([]*TurnResult, error) {
 	callerID := os.Getenv("HC_TERMINAL_ID")
 	if callerID == "" {
 		return nil, fmt.Errorf("`relay wait --all` requires running inside Herdr ($HC_TERMINAL_ID is unset)")
-	}
-	if timeout <= 0 && cfg != nil {
-		timeout = cfg.DefaultTimeout
 	}
 
 	// Snapshot eligible children BEFORE waiting so newly launched sessions aren't mixed in unexpectedly.
@@ -218,139 +209,38 @@ func WaitAll(cfg *config.Config, timeout int) ([]*TurnResult, error) {
 		return nil, nil
 	}
 
-	args := []string{"wait", "--children", "all", "--json"}
-	if timeout > 0 {
-		args = append(args, "--timeout", fmt.Sprintf("%d", timeout))
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeout+15)*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, "hc", args...)
-	var stdoutBuf, stderrBuf bytes.Buffer
-	cmd.Stdout = &stdoutBuf
-	cmd.Stderr = &stderrBuf
-	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("hc wait --children all failed: %w\n%s", err, strings.TrimSpace(stderrBuf.String()))
-	}
-	if err := validateHCWaitJSON(stdoutBuf.Bytes()); err != nil {
-		return nil, err
-	}
-
-	type captured struct {
-		sess  *state.Session
-		reply string
-	}
-	var caps []captured
-	var capErrs []string
-	for _, sess := range eligible {
-		cp := *sess
-		reply, capErr := captureHCReply(&cp)
-		if capErr != nil {
-			capErrs = append(capErrs, fmt.Sprintf("%s: %v", sess.Name, capErr))
+	dl := newWaitDeadline(timeout)
+	for {
+		secs, ok := dl.next()
+		if !ok {
+			return nil, stillRunningError(sessionNames(eligible))
+		}
+		started := time.Now()
+		resp, err := runHCWait([]string{"wait", "--children", "all", "--json"}, secs)
+		if errors.Is(err, ErrStillRunning) {
+			dl.pauseAfterFastReturn(started, true)
 			continue
 		}
-		caps = append(caps, captured{sess: &cp, reply: reply})
+		if err != nil {
+			return nil, err
+		}
+		if isMessageInterrupt(resp) {
+			return nil, ErrInterruptedByMessage
+		}
+		break
 	}
 
-	var results []*TurnResult
-	now := time.Now()
-	err = state.Update(func(st *state.Store) error {
-		for _, c := range caps {
-			cur, ok := st.Sessions[c.sess.Name]
-			if !ok || (c.sess.Generation != "" && cur.Generation != c.sess.Generation) {
-				continue
-			}
-			if c.reply != cur.LastOutput {
-				cur.LastTurnAt = now
-				if !cur.TurnStartedAt.IsZero() {
-					dur := now.Sub(cur.TurnStartedAt).Milliseconds()
-					if dur > 0 {
-						cur.LastDurationMs = dur
-						cur.TotalDurationMs += dur
-					}
-					cur.TurnStartedAt = time.Time{}
-				}
-			}
-			cur.LastOutput = c.reply
-			cur.Status = "alive"
-			cur.Activity = "idle"
-			applyCapturedMeta(cur, c.sess)
-			cp := *cur
-			results = append(results, &TurnResult{Session: &cp, Output: c.reply})
-		}
-		return nil
-	})
-	if err != nil {
-		return results, err
+	var terms map[string]hcTerminal
+	if list, lsErr := hcListTerminals(); lsErr == nil {
+		terms = liveTerminalsByAddr(list)
 	}
-	if len(capErrs) > 0 {
-		return results, fmt.Errorf("failed reading some sessions: %s", strings.Join(capErrs, "; "))
-	}
-	return results, nil
+	caps, capErrs := captureHCSessions(eligible, terms)
+	return recordHCCaptures(caps, capErrs)
 }
 
-func parseHCWaitAnyTargets(raw []byte) []string {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 {
-		return nil
-	}
-	var obj map[string]any
-	if err := json.Unmarshal(trimmed, &obj); err != nil {
-		return nil
-	}
-
-	parentID := strings.TrimSpace(os.Getenv("HC_TERMINAL_ID"))
-	seen := make(map[string]bool)
-	var targets []string
-	add := func(s string) {
-		s = strings.TrimSpace(s)
-		if s != "" && s != parentID && !seen[s] {
-			seen[s] = true
-			targets = append(targets, s)
-		}
-	}
-
-	extractFromMap := func(m map[string]any, isChildEntry bool) {
-		if ended, hasEnded := m["ended"]; hasEnded {
-			if b, ok := ended.(bool); ok && !b {
-				return
-			}
-		}
-		if reason, ok := m["reason"].(string); ok {
-			r := strings.ToLower(strings.TrimSpace(reason))
-			if r == "timeout" || r == "message" || (isChildEntry && r == "exit") {
-				return
-			}
-		}
-		for _, k := range []string{"terminal", "address", "terminal_id", "name", "child", "winner"} {
-			switch v := m[k].(type) {
-			case string:
-				add(v)
-			case map[string]any:
-				if addr, ok := v["address"].(string); ok {
-					add(addr)
-				}
-				if nm, ok := v["name"].(string); ok {
-					add(nm)
-				}
-			}
-		}
-	}
-
-	extractFromMap(obj, false)
-	for _, listKey := range []string{"children", "terminals", "events"} {
-		if arr, ok := obj[listKey].([]any); ok {
-			for _, item := range arr {
-				if m, ok := item.(map[string]any); ok {
-					extractFromMap(m, true)
-				}
-			}
-		}
-	}
-	return targets
-}
-
-// WaitAny waits for the next active hc session spawned by this caller to finish a turn
-// and returns its latest reply (capturing outside the state lock).
+// WaitAny returns the caller's hc children that finished a turn whose reply hasn't been
+// consumed yet; if none have, it blocks until the next one finishes.
+// timeout <= 0 blocks until done; on expiry the error wraps ErrStillRunning.
 func WaitAny(cfg *config.Config, timeout int) ([]*TurnResult, error) {
 	if _, err := exec.LookPath("hc"); err != nil {
 		return nil, fmt.Errorf("`relay wait --any` requires Herdr (`hc` binary not found in PATH)")
@@ -359,100 +249,52 @@ func WaitAny(cfg *config.Config, timeout int) ([]*TurnResult, error) {
 	if callerID == "" {
 		return nil, fmt.Errorf("`relay wait --any` requires running inside Herdr ($HC_TERMINAL_ID is unset)")
 	}
-	if timeout <= 0 && cfg != nil {
-		timeout = cfg.DefaultTimeout
-	}
-	args := []string{"wait", "--children", "any", "--json"}
-	if timeout > 0 {
-		args = append(args, "--timeout", fmt.Sprintf("%d", timeout))
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeout+15)*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, "hc", args...)
-	var stdoutBuf, stderrBuf bytes.Buffer
-	cmd.Stdout = &stdoutBuf
-	cmd.Stderr = &stderrBuf
-	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("hc wait --children any failed: %w\n%s", err, strings.TrimSpace(stderrBuf.String()))
-	}
-	if err := validateHCWaitJSON(stdoutBuf.Bytes()); err != nil {
-		return nil, err
-	}
 
-	targets := parseHCWaitAnyTargets(stdoutBuf.Bytes())
-	if len(targets) == 0 {
-		return nil, nil
-	}
-	targetSet := make(map[string]bool, len(targets))
-	for _, t := range targets {
-		targetSet[t] = true
-	}
+	dl := newWaitDeadline(timeout)
+	for {
+		// `hc wait --children any` only reports transitions, so first look for children
+		// that already finished but whose reply relay hasn't returned yet.
+		list, err := hcListTerminals()
+		if err != nil {
+			return nil, err
+		}
+		terms := liveTerminalsByAddr(list)
+		st, err := state.Load()
+		if err != nil {
+			return nil, err
+		}
+		scan := scanHCChildren(st, terms, callerID)
+		if len(scan.ready) > 0 {
+			caps, capErrs := captureHCSessions(scan.ready, terms)
+			return recordHCCaptures(caps, capErrs)
+		}
+		if len(scan.newlyBlocked) > 0 {
+			markBlocked(scan.newlyBlocked)
+			names := sessionNames(scan.newlyBlocked)
+			return nil, fmt.Errorf("blocked on a prompt/approval: %s (attach with `relay attach <name>` or inspect with `relay read <name>`)", strings.Join(names, ", "))
+		}
+		if len(scan.pending) == 0 {
+			return nil, nil
+		}
 
-	st, err := state.Load()
-	if err != nil {
-		return nil, err
-	}
-
-	type captured struct {
-		sess  *state.Session
-		reply string
-	}
-	var caps []captured
-	var capErrs []string
-	for _, sess := range st.List() {
-		if sess.Backend != "hc" || sess.Status == "exited" || sess.TerminalID == "" {
+		secs, ok := dl.next()
+		if !ok {
+			return nil, stillRunningError(sessionNames(scan.pending))
+		}
+		started := time.Now()
+		resp, err := runHCWait([]string{"wait", "--children", "any", "--json"}, secs)
+		if errors.Is(err, ErrStillRunning) {
+			dl.pauseAfterFastReturn(started, true)
 			continue
 		}
-		if !matchesCallerScope(sess, callerID) {
-			continue
+		if err != nil {
+			return nil, err
 		}
-		if !targetSet[sess.TerminalID] && !targetSet[sess.Name] {
-			continue
+		if isMessageInterrupt(resp) {
+			return nil, ErrInterruptedByMessage
 		}
-		cp := *sess
-		reply, capErr := captureHCReply(&cp)
-		if capErr != nil {
-			capErrs = append(capErrs, fmt.Sprintf("%s: %v", sess.Name, capErr))
-			continue
-		}
-		caps = append(caps, captured{sess: &cp, reply: reply})
+		dl.pauseAfterFastReturn(started, false)
 	}
-
-	var results []*TurnResult
-	now := time.Now()
-	err = state.Update(func(st *state.Store) error {
-		for _, c := range caps {
-			cur, ok := st.Sessions[c.sess.Name]
-			if !ok || (c.sess.Generation != "" && cur.Generation != c.sess.Generation) {
-				continue
-			}
-			if c.reply != cur.LastOutput {
-				cur.LastTurnAt = now
-				if !cur.TurnStartedAt.IsZero() {
-					dur := now.Sub(cur.TurnStartedAt).Milliseconds()
-					if dur > 0 {
-						cur.LastDurationMs = dur
-						cur.TotalDurationMs += dur
-					}
-					cur.TurnStartedAt = time.Time{}
-				}
-			}
-			cur.LastOutput = c.reply
-			cur.Status = "alive"
-			cur.Activity = "idle"
-			applyCapturedMeta(cur, c.sess)
-			cp := *cur
-			results = append(results, &TurnResult{Session: &cp, Output: c.reply})
-		}
-		return nil
-	})
-	if err != nil {
-		return results, err
-	}
-	if len(capErrs) > 0 {
-		return results, fmt.Errorf("failed reading some sessions: %s", strings.Join(capErrs, "; "))
-	}
-	return results, nil
 }
 
 // gitCmd runs git in dir with repository-override environment variables stripped so

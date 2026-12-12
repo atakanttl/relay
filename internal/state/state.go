@@ -49,10 +49,10 @@ type Session struct {
 	Brand              string    `json:"brand"`
 	Model              string    `json:"model"`
 	Effort             string    `json:"effort,omitempty"`
-	Backend            string    `json:"backend"`                      // "hc" or "headless"
-	Status             string    `json:"status,omitempty"`             // "alive" or "exited"
-	Activity           string    `json:"activity,omitempty"`           // "starting", "busy", "idle", "attached"
-	WorkerPID          int       `json:"worker_pid,omitempty"`         // active headless worker process group leader PID
+	Backend            string    `json:"backend"`              // "hc" or "headless"
+	Status             string    `json:"status,omitempty"`     // "alive" or "exited"
+	Activity           string    `json:"activity,omitempty"`   // "starting", "busy", "blocked", "idle", "attached"
+	WorkerPID          int       `json:"worker_pid,omitempty"` // active headless worker process group leader PID
 	CWD                string    `json:"cwd"`
 	TerminalID         string    `json:"terminal_id,omitempty"`        // hc terminal address
 	ParentTerminalID   string    `json:"parent_terminal_id,omitempty"` // hc caller terminal ID
@@ -62,6 +62,8 @@ type Session struct {
 	WorktreeBranch     string    `json:"worktree_branch,omitempty"`
 	WorktreeRepo       string    `json:"worktree_repo,omitempty"`
 	WorktreeBaseCommit string    `json:"worktree_base_commit,omitempty"`
+	HCTurnBase         int       `json:"hc_turn_base,omitempty"`     // hc completed-turn count when the latest prompt was sent
+	HCTurnConsumed     int       `json:"hc_turn_consumed,omitempty"` // hc turn whose reply relay last captured
 	Turns              int       `json:"turns"`
 	CreatedAt          time.Time `json:"created_at"`
 	LastTurnAt         time.Time `json:"last_turn_at"`

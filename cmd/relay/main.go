@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -21,9 +22,15 @@ import (
 
 const maxPromptBytes = 10 * 1024 * 1024 // 10 MiB safety cap
 
+// exitStillRunning is the exit code when a wait/turn timed out but the agent is still running.
+const exitStillRunning = 124
+
 func main() {
 	if err := run(os.Args[1:]); err != nil {
 		fmt.Fprintf(os.Stderr, "relay: %v\n", err)
+		if errors.Is(err, backend.ErrStillRunning) {
+			os.Exit(exitStillRunning)
+		}
 		os.Exit(1)
 	}
 }
@@ -400,7 +407,7 @@ func cmdWait(cfg *config.Config, args []string) error {
 			return err
 		}
 		if len(results) == 0 && err == nil {
-			fmt.Println("No completed child turn.")
+			fmt.Println("No running child sessions to wait for.")
 			return nil
 		}
 		for i, r := range results {
@@ -545,7 +552,7 @@ func cmdList(args []string) error {
 		if status == "" {
 			status = "-"
 		}
-		if s.Activity == "busy" || s.Activity == "starting" || s.Activity == "attached" {
+		if s.Activity == "busy" || s.Activity == "starting" || s.Activity == "blocked" || s.Activity == "attached" {
 			status = status + "/" + s.Activity
 		}
 		parts := []string{
@@ -569,7 +576,7 @@ func cmdList(args []string) error {
 }
 
 func formatIdleAge(s *state.Session) string {
-	if s == nil || s.Activity == "busy" || s.Activity == "starting" || s.Activity == "attached" {
+	if s == nil || s.Activity == "busy" || s.Activity == "starting" || s.Activity == "blocked" || s.Activity == "attached" {
 		return ""
 	}
 	ref := s.LastTurnAt
@@ -978,7 +985,7 @@ Usage:
   relay send [flags] <name> [prompt...]   Send a follow-up prompt to a session
   relay wait [flags] <name>               Wait for a session's current turn
   relay wait --all [flags]                Wait for all active hc sessions of this terminal
-  relay wait --any [flags]                Wait for the next active hc session of this terminal
+  relay wait --any [flags]                Wait for the next finished hc session of this terminal
   relay read [flags] <name>               Read a session's latest output
   relay attach <name>                     Attach to a session (hc: ctrl+q detach · headless: interactive resume)
   relay ls [--json]                       List sessions with live status & stats
@@ -1018,8 +1025,12 @@ Send flags:
 Wait flags:
       --all                Wait for all active hc sessions spawned by this terminal
       --any                Wait for the next active hc session spawned by this terminal
-  -t, --timeout <sec>      Wait timeout in seconds
+  -t, --timeout <sec>      Give up after <sec> seconds (default: wait until done)
       --json               Output JSON
+  --any returns already-finished, not-yet-returned children first, then blocks.
+
+Exit codes:
+  124                      Timed out; the agent is still running (wait again)
 
 Read flags:
   -n, --lines <n>          Number of lines to read (default: 100)

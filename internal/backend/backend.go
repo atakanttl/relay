@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -356,39 +357,52 @@ func Read(name string, lines int) (string, *state.Session, error) {
 }
 
 // Wait blocks until an hc session finishes its current turn.
+// timeout <= 0 blocks until done; on expiry the error wraps ErrStillRunning.
 func Wait(cfg *config.Config, name string, timeout int) (string, *state.Session, error) {
 	sess, err := state.Get(name)
 	if err != nil {
 		return "", nil, err
 	}
-	if timeout <= 0 {
-		timeout = cfg.DefaultTimeout
-	}
 	if sess.Backend == "hc" {
-		if err := waitHC(sess.TerminalID, timeout); err != nil {
-			return "", sess, err
+		dl := newWaitDeadline(timeout)
+		var turn *int
+		var notStarted time.Time
+		for {
+			secs, ok := dl.next()
+			if !ok {
+				return "", sess, stillRunningError([]string{name})
+			}
+			started := time.Now()
+			resp, err := waitHC(sess.TerminalID, secs)
+			if errors.Is(err, ErrStillRunning) {
+				dl.pauseAfterFastReturn(started, true)
+				continue
+			}
+			if err != nil {
+				return "", sess, err
+			}
+			// A just-sent prompt may not have started yet: wait until hc's turn counter advances.
+			// Bounded so a prompt that never started can't spin forever.
+			if resp != nil && resp.Turn != nil && !hcTurnFinished(sess, resp.Turn) && sess.Activity == "busy" {
+				if notStarted.IsZero() {
+					notStarted = time.Now()
+				}
+				if time.Since(notStarted) < 30*time.Second {
+					dl.pause(500 * time.Millisecond)
+					continue
+				}
+			}
+			if resp != nil {
+				turn = resp.Turn
+			}
+			break
 		}
 		reply, err := captureHCReply(sess)
 		if err != nil {
 			return "", sess, err
 		}
-		now := time.Now()
 		updated, uerr := state.UpdateGeneration(name, sess.Generation, func(s *state.Session) {
-			if reply != s.LastOutput {
-				s.LastTurnAt = now
-				if !s.TurnStartedAt.IsZero() {
-					dur := now.Sub(s.TurnStartedAt).Milliseconds()
-					if dur > 0 {
-						s.LastDurationMs = dur
-						s.TotalDurationMs += dur
-					}
-					s.TurnStartedAt = time.Time{}
-				}
-			}
-			s.LastOutput = reply
-			s.Status = "alive"
-			s.Activity = "idle"
-			applyCapturedMeta(s, sess)
+			applyCapturedReply(s, sess, reply, turn, time.Now())
 		})
 		if uerr != nil {
 			return reply, sess, uerr

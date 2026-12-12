@@ -44,6 +44,6 @@ Never kill-and-respawn on a bad answer, and **do NOT auto-kill a subagent immedi
 - `relay prune [--stale 2h]` — clean up exited sessions (and optionally kill/prune forgotten sessions idle longer than `--stale`).
 - `relay read <handle> [--raw]` — read latest output.
 - `relay attach <handle>` — attach interactively (`hc`: `Ctrl+Q` to detach; `headless`: `Ctrl+D` to exit).
-- `relay wait <handle> | --any | --all` — wait for `--bg` session(s) to finish (Herdr `hc` only).
+- `relay wait <handle> | --any | --all` — wait for `--bg` session(s) to finish (Herdr `hc` only). Blocks until done unless `-t <sec>` is given; exit code `124` means timed out but still running (just wait again). `--any` first returns children that already finished but haven't been returned yet; it prints `No running child sessions to wait for.` once none are left.
 - `relay kill <handle>... | --all` — terminate active session(s).
 - `relay` (interactive) — Bubble Tea TUI to configure models/efforts/aliases, attach to live sessions (`a`), prune (`p`), or kill (`x`).

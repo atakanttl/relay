@@ -160,42 +160,6 @@ exit 0
 	}
 }
 
-func TestParseHCWaitAnyTargets(t *testing.T) {
-	t.Setenv("HC_TERMINAL_ID", "t-parent")
-
-	cases := []struct {
-		raw  string
-		want []string
-	}{
-		{`{"terminal":"t1"}`, []string{"t1"}},
-		{`{"address":"t2","reason":"done"}`, []string{"t2"}},
-		{`{"terminal":"t-parent","reason":"message"}`, nil},
-		{`{"terminal":"t-parent","reason":"timeout","ended":false}`, nil},
-		{
-			`{
-				"terminal": "t-parent",
-				"children": [
-					{"address": "t-exited", "name": "s-exited", "ended": true, "reason": "exit"},
-					{"address": "t-running", "name": "s-running", "ended": false, "reason": "working"},
-					{"address": "t-done", "name": "s-done", "ended": true, "reason": "done"}
-				]
-			}`,
-			[]string{"t-done", "s-done"},
-		},
-	}
-	for _, tc := range cases {
-		got := parseHCWaitAnyTargets([]byte(tc.raw))
-		if len(got) != len(tc.want) {
-			t.Fatalf("parseHCWaitAnyTargets(%s) = %v, want %v", tc.raw, got, tc.want)
-		}
-		for i := range tc.want {
-			if got[i] != tc.want[i] {
-				t.Fatalf("parseHCWaitAnyTargets(%s)[%d] = %q, want %q", tc.raw, i, got[i], tc.want[i])
-			}
-		}
-	}
-}
-
 func initTempGitRepo(t *testing.T) string {
 	t.Helper()
 	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)

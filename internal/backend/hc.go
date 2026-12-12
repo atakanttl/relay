@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -23,11 +24,34 @@ type hcRunResponse struct {
 }
 
 type hcWaitResponse struct {
-	Ended    *bool   `json:"ended"`
-	Reason   string  `json:"reason"`
-	Status   string  `json:"status"`
-	ExitCode *int    `json:"exit_code"`
-	Terminal string  `json:"terminal"`
+	Ended    *bool            `json:"ended"`
+	Reason   string           `json:"reason"`
+	Status   string           `json:"status"`
+	ExitCode *int             `json:"exit_code"`
+	Terminal string           `json:"terminal"`
+	Turn     *int             `json:"turn"`
+	Children []hcWaitResponse `json:"children"`
+	// `hc send --json` reports the pre-send turn at top level and nests its wait result here.
+	Started *bool           `json:"started"`
+	Wait    *hcWaitResponse `json:"wait"`
+}
+
+// ErrStillRunning reports that a wait ran out of time before the turn finished.
+var ErrStillRunning = errors.New("still running")
+
+// ErrInterruptedByMessage reports that a children wait ended because someone messaged the caller.
+var ErrInterruptedByMessage = errors.New("wait interrupted by a message to this terminal")
+
+func parseHCWaitResponse(raw []byte) (*hcWaitResponse, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return nil, false
+	}
+	var resp hcWaitResponse
+	if err := json.Unmarshal(trimmed, &resp); err != nil {
+		return nil, false
+	}
+	return &resp, true
 }
 
 // preTrustPath runs an optional `trust-path` helper ONLY when explicitly opted in via RELAY_TRUST_PATH=1.
@@ -221,7 +245,8 @@ func spawnHC(brandCfg config.BrandConfig, opts SpawnOpts) (res *TurnResult, laun
 
 	// Deliver initial prompt (only increment Turns once accepted by hc send).
 	if opts.BG {
-		if sendErr := hcSendText(termID, opts.Prompt, false, 0); sendErr != nil {
+		sendRes, sendErr := hcSendText(termID, opts.Prompt, false, 0)
+		if sendErr != nil {
 			return &TurnResult{Session: sess, Running: true}, true, sendErr
 		}
 		updated, _ := state.UpdateGeneration(opts.Name, opts.generation, func(s *state.Session) {
@@ -229,6 +254,7 @@ func spawnHC(brandCfg config.BrandConfig, opts SpawnOpts) (res *TurnResult, laun
 			s.Activity = "busy"
 			s.TurnStartedAt = start
 			s.LastPrompt = opts.Prompt
+			setHCTurnBase(s, sendRes)
 		})
 		if updated != nil {
 			sess = updated
@@ -241,11 +267,20 @@ func spawnHC(brandCfg config.BrandConfig, opts SpawnOpts) (res *TurnResult, laun
 		s.TurnStartedAt = start
 	})
 
-	if sendErr := hcSendText(termID, opts.Prompt, true, opts.Timeout); sendErr != nil {
+	sendRes, sendErr := hcSendText(termID, opts.Prompt, true, opts.Timeout)
+	if sendErr != nil {
+		delivered := errors.Is(sendErr, ErrStillRunning)
 		_, _ = state.UpdateGeneration(opts.Name, opts.generation, func(s *state.Session) {
+			if delivered {
+				// The prompt was delivered and the turn is still running: keep it busy.
+				s.Turns = 1
+				s.LastPrompt = opts.Prompt
+				setHCTurnBase(s, sendRes)
+				return
+			}
 			s.Activity = "idle"
 		})
-		return &TurnResult{Session: sess, Running: true}, true, fmt.Errorf("session %s (%s) still running: %w", opts.Name, termID, sendErr)
+		return &TurnResult{Session: sess, Running: true}, true, fmt.Errorf("session %s (%s): %w", opts.Name, termID, sendErr)
 	}
 
 	reply, capErr := captureHCReply(sess)
@@ -262,6 +297,8 @@ func spawnHC(brandCfg config.BrandConfig, opts SpawnOpts) (res *TurnResult, laun
 		s.TotalDurationMs += dur
 		s.Activity = "idle"
 		applyCapturedMeta(s, sess)
+		setHCTurnBase(s, sendRes)
+		markHCTurnConsumed(s, sendRes.DoneTurn)
 	})
 	if saveErr != nil {
 		return &TurnResult{Session: sess, Output: reply, Running: true}, true, saveErr
@@ -278,7 +315,8 @@ func sendHC(sess *state.Session, opts SendOpts) (*TurnResult, error) {
 	gen := sess.Generation
 
 	if opts.BG {
-		if err := hcSendText(sess.TerminalID, opts.Prompt, false, 0); err != nil {
+		sendRes, err := hcSendText(sess.TerminalID, opts.Prompt, false, 0)
+		if err != nil {
 			return nil, err
 		}
 		updated, uerr := state.UpdateGeneration(sess.Name, gen, func(s *state.Session) {
@@ -287,6 +325,7 @@ func sendHC(sess *state.Session, opts SendOpts) (*TurnResult, error) {
 			s.TurnStartedAt = start
 			s.LastPrompt = opts.Prompt
 			s.Status = "alive"
+			setHCTurnBase(s, sendRes)
 		})
 		if uerr != nil {
 			return &TurnResult{Session: sess, Running: true}, uerr
@@ -302,8 +341,17 @@ func sendHC(sess *state.Session, opts SendOpts) (*TurnResult, error) {
 		return nil, err
 	}
 
-	if err := hcSendText(sess.TerminalID, opts.Prompt, true, opts.Timeout); err != nil {
+	sendRes, err := hcSendText(sess.TerminalID, opts.Prompt, true, opts.Timeout)
+	if err != nil {
+		delivered := errors.Is(err, ErrStillRunning)
 		_, _ = state.UpdateGeneration(sess.Name, gen, func(s *state.Session) {
+			if delivered {
+				// The prompt was delivered and the turn is still running: keep it busy.
+				s.Turns++
+				s.LastPrompt = opts.Prompt
+				setHCTurnBase(s, sendRes)
+				return
+			}
 			s.Activity = "idle"
 		})
 		return &TurnResult{Session: sess, Running: true}, err
@@ -327,6 +375,8 @@ func sendHC(sess *state.Session, opts SendOpts) (*TurnResult, error) {
 		s.Status = "alive"
 		s.Activity = "idle"
 		applyCapturedMeta(s, sess)
+		setHCTurnBase(s, sendRes)
+		markHCTurnConsumed(s, sendRes.DoneTurn)
 	})
 	if uerr != nil {
 		return &TurnResult{Session: sess, Output: reply}, uerr
@@ -369,18 +419,24 @@ func waitForStartupReady(termID, brand string) error {
 }
 
 func validateHCWaitJSON(raw []byte) error {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || trimmed[0] != '{' {
+	resp, ok := parseHCWaitResponse(raw)
+	if !ok {
 		return nil
 	}
-	var resp hcWaitResponse
-	if err := json.Unmarshal(trimmed, &resp); err != nil {
+	return validateHCWait(resp)
+}
+
+func validateHCWait(resp *hcWaitResponse) error {
+	if resp == nil {
 		return nil
+	}
+	if resp.Wait != nil {
+		resp = resp.Wait
 	}
 	reason := strings.ToLower(strings.TrimSpace(resp.Reason))
 	status := strings.ToLower(strings.TrimSpace(resp.Status))
 	if reason == "timeout" || (resp.Ended != nil && !*resp.Ended) {
-		return fmt.Errorf("turn did not finish (reason=%q, status=%q); still running — inspect with `relay read` or `relay wait`", resp.Reason, resp.Status)
+		return fmt.Errorf("turn did not finish (reason=%q, status=%q); %w — inspect with `relay read` or `relay wait`", resp.Reason, resp.Status, ErrStillRunning)
 	}
 	if status == "blocked" {
 		return fmt.Errorf("agent is blocked on a prompt/approval (attach with `relay attach` or inspect with `relay read`)")
@@ -394,7 +450,13 @@ func validateHCWaitJSON(raw []byte) error {
 	return nil
 }
 
-func hcSendText(termID, text string, wait bool, timeout int) error {
+// hcSendResult carries the hc turn counters reported by `hc send --json`.
+type hcSendResult struct {
+	BaseTurn *int // completed turns before this prompt
+	DoneTurn *int // completed turns after waiting (only with wait)
+}
+
+func hcSendText(termID, text string, wait bool, timeout int) (*hcSendResult, error) {
 	args := []string{"send", "--json"}
 	if wait {
 		args = append(args, "--wait")
@@ -422,14 +484,22 @@ func hcSendText(termID, text string, wait bool, timeout int) error {
 		if detail == "" {
 			detail = strings.TrimSpace(stdoutBuf.String())
 		}
-		return fmt.Errorf("hc send failed: %w\n%s", err, detail)
+		return nil, fmt.Errorf("hc send failed: %w\n%s", err, detail)
 	}
-	if wait {
-		if err := validateHCWaitJSON(stdoutBuf.Bytes()); err != nil {
-			return err
+	res := &hcSendResult{}
+	resp, ok := parseHCWaitResponse(stdoutBuf.Bytes())
+	if ok {
+		res.BaseTurn = resp.Turn
+		if resp.Wait != nil {
+			res.DoneTurn = resp.Wait.Turn
 		}
 	}
-	return nil
+	if wait && ok {
+		if err := validateHCWait(resp); err != nil {
+			return res, err
+		}
+	}
+	return res, nil
 }
 
 func waitHCAllowIdle(termID string, timeout int) error {
@@ -442,32 +512,42 @@ func waitHCAllowIdle(termID string, timeout int) error {
 	return exec.CommandContext(ctx, "hc", args...).Run()
 }
 
-func waitHC(termID string, timeout int) error {
-	args := []string{"wait", "--json", termID}
-	if timeout > 0 {
-		args = append(args, "--timeout", strconv.Itoa(timeout))
+// runHCWait runs one bounded `hc wait` call. A timeout is returned as an error wrapping
+// ErrStillRunning (with the parsed response) so callers can loop.
+func runHCWait(args []string, timeout int) (*hcWaitResponse, error) {
+	if timeout <= 0 {
+		timeout = hcWaitChunkSecs
 	}
-	var ctx context.Context
-	var cancel context.CancelFunc
-	if timeout > 0 {
-		ctx, cancel = context.WithTimeout(context.Background(), time.Duration(timeout+15)*time.Second)
-	} else {
-		ctx, cancel = context.WithTimeout(context.Background(), 5*time.Minute)
-	}
+	full := append(append([]string{}, args...), "--timeout", strconv.Itoa(timeout))
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeout+15)*time.Second)
 	defer cancel()
 
-	cmd := exec.CommandContext(ctx, "hc", args...)
+	cmd := exec.CommandContext(ctx, "hc", full...)
 	var stdoutBuf, stderrBuf bytes.Buffer
 	cmd.Stdout = &stdoutBuf
 	cmd.Stderr = &stderrBuf
-	if err := cmd.Run(); err != nil {
+	runErr := cmd.Run()
+	resp, ok := parseHCWaitResponse(stdoutBuf.Bytes())
+	if runErr != nil {
+		if ok {
+			if verr := validateHCWait(resp); errors.Is(verr, ErrStillRunning) {
+				return resp, verr
+			}
+		}
 		detail := strings.TrimSpace(stderrBuf.String())
 		if detail == "" {
 			detail = strings.TrimSpace(stdoutBuf.String())
 		}
-		return fmt.Errorf("hc wait failed: %w\n%s", err, detail)
+		return resp, fmt.Errorf("hc %s failed: %w\n%s", strings.Join(args, " "), runErr, detail)
 	}
-	return validateHCWaitJSON(stdoutBuf.Bytes())
+	if !ok {
+		return &hcWaitResponse{}, nil
+	}
+	return resp, validateHCWait(resp)
+}
+
+func waitHC(termID string, timeout int) (*hcWaitResponse, error) {
+	return runHCWait([]string{"wait", "--json", termID}, timeout)
 }
 
 func readHC(termID string, lines int) (string, error) {
