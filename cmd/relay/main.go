@@ -19,6 +19,8 @@ import (
 	"github.com/atakanttl/relay/internal/tui"
 )
 
+const maxPromptBytes = 10 * 1024 * 1024 // 10 MiB safety cap
+
 func main() {
 	if err := run(os.Args[1:]); err != nil {
 		fmt.Fprintf(os.Stderr, "relay: %v\n", err)
@@ -27,31 +29,21 @@ func main() {
 }
 
 func run(args []string) error {
-	cfg, err := config.Load()
-	if err != nil {
-		return err
-	}
-
 	if len(args) == 0 {
+		cfg, err := config.Load()
+		if err != nil {
+			return err
+		}
 		return tui.Run(cfg)
 	}
 
+	// Commands that do NOT require config.json to be valid (recovery commands always work!).
 	switch args[0] {
-	case "tui":
-		return tui.Run(cfg)
 	case "help", "-h", "--help":
 		printHelp()
 		return nil
-	case "spawn":
-		return cmdSpawn(cfg, args[1:])
-	case "send":
-		return cmdSend(cfg, args[1:])
-	case "wait":
-		return cmdWait(cfg, args[1:])
 	case "read":
 		return cmdRead(args[1:])
-	case "attach":
-		return cmdAttach(cfg, args[1:])
 	case "ls", "list":
 		return cmdList(args[1:])
 	case "prune":
@@ -60,6 +52,24 @@ func run(args []string) error {
 		return cmdKill(args[1:])
 	case "kill-all", "killall":
 		return cmdKillAll(args[1:])
+	}
+
+	cfg, err := config.Load()
+	if err != nil {
+		return err
+	}
+
+	switch args[0] {
+	case "tui":
+		return tui.Run(cfg)
+	case "spawn":
+		return cmdSpawn(cfg, args[1:])
+	case "send":
+		return cmdSend(cfg, args[1:])
+	case "wait":
+		return cmdWait(cfg, args[1:])
+	case "attach":
+		return cmdAttach(cfg, args[1:])
 	case "models":
 		return cmdModels(cfg, args[1:])
 	case "effort":
@@ -82,12 +92,28 @@ func isStdinTTY() bool {
 	return fi.Mode()&os.ModeCharDevice != 0
 }
 
+func readLimited(r io.Reader, limit int64) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(r, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit {
+		return nil, fmt.Errorf("input exceeds maximum allowed size of %d MiB", limit/(1024*1024))
+	}
+	return data, nil
+}
+
 func prependContextFile(prompt, path string) (string, error) {
 	path = strings.TrimSpace(path)
 	if path == "" {
 		return prompt, nil
 	}
-	data, err := os.ReadFile(path)
+	f, err := os.Open(path)
+	if err != nil {
+		return "", fmt.Errorf("read --context-file %s: %w", path, err)
+	}
+	defer func() { _ = f.Close() }()
+	data, err := readLimited(f, maxPromptBytes)
 	if err != nil {
 		return "", fmt.Errorf("read --context-file %s: %w", path, err)
 	}
@@ -99,10 +125,13 @@ func prependContextFile(prompt, path string) (string, error) {
 }
 
 func resolvePrompt(args []string, useStdin bool, stdin io.Reader, isTTY func() bool) (string, error) {
+	if useStdin && len(args) > 0 && !(len(args) == 1 && args[0] == "-") {
+		return "", fmt.Errorf("cannot combine --stdin with positional prompt arguments")
+	}
 	readFromStdin := useStdin || (len(args) == 1 && args[0] == "-") || (len(args) == 0 && !isTTY())
 	var raw string
 	if readFromStdin {
-		data, err := io.ReadAll(stdin)
+		data, err := readLimited(stdin, maxPromptBytes)
 		if err != nil {
 			return "", fmt.Errorf("read prompt from stdin: %w", err)
 		}
@@ -117,15 +146,15 @@ func resolvePrompt(args []string, useStdin bool, stdin io.Reader, isTTY func() b
 	return prompt, nil
 }
 
-// reorderFlags hoists known flags that appear after positional args (up to "--")
-// so commands like `relay spawn claude "task" -m haiku` work as expected instead of
-// silently embedding `-m haiku` in the prompt.
-func reorderFlags(args []string, valueFlags, boolFlags map[string]bool) []string {
+// reorderFlags hoists known flags before positional arguments, rejects unknown flag-like
+// tokens before "--" (so misspelled flags like `--worktre` never silently become prompt text),
+// and consumes the first "--" separator cleanly.
+func reorderFlags(args []string, valueFlags, boolFlags map[string]bool) ([]string, error) {
 	var flags, positional []string
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		if a == "--" {
-			positional = append(positional, args[i:]...)
+			positional = append(positional, args[i+1:]...)
 			break
 		}
 		if strings.HasPrefix(a, "-") && len(a) > 1 {
@@ -136,7 +165,10 @@ func reorderFlags(args []string, valueFlags, boolFlags map[string]bool) []string
 			}
 			if valueFlags[name] {
 				flags = append(flags, a)
-				if !hasEq && i+1 < len(args) {
+				if !hasEq {
+					if i+1 >= len(args) {
+						return nil, fmt.Errorf("flag %s requires a value", a)
+					}
 					i++
 					flags = append(flags, args[i])
 				}
@@ -146,17 +178,29 @@ func reorderFlags(args []string, valueFlags, boolFlags map[string]bool) []string
 				flags = append(flags, a)
 				continue
 			}
+			return nil, fmt.Errorf("unknown flag %q (use `--` before prompt text starting with '-')", a)
 		}
 		positional = append(positional, a)
 	}
-	return append(flags, positional...)
+	if len(positional) > 0 {
+		// Insert "--" before positional args so flag.FlagSet never tries to re-parse prompt tokens starting with "-".
+		out := make([]string, 0, len(flags)+1+len(positional))
+		out = append(out, flags...)
+		out = append(out, "--")
+		out = append(out, positional...)
+		return out, nil
+	}
+	return flags, nil
 }
 
 func cmdSpawn(cfg *config.Config, args []string) error {
-	args = reorderFlags(args,
+	reordered, err := reorderFlags(args,
 		map[string]bool{"m": true, "model": true, "e": true, "effort": true, "n": true, "name": true, "C": true, "cwd": true, "b": true, "backend": true, "f": true, "context-file": true, "t": true, "timeout": true},
-		map[string]bool{"bg": true, "worktree": true, "stdin": true, "json": true},
+		map[string]bool{"bg": true, "worktree": true, "stdin": true, "json": true, "h": true, "help": true},
 	)
+	if err != nil {
+		return err
+	}
 
 	fs := flag.NewFlagSet("spawn", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
@@ -179,7 +223,7 @@ func cmdSpawn(cfg *config.Config, args []string) error {
 	stdinFlag := fs.Bool("stdin", false, "Read prompt from stdin")
 	jsonFlag := fs.Bool("json", false, "Output JSON")
 
-	if err := fs.Parse(args); err != nil {
+	if err := fs.Parse(reordered); err != nil {
 		return err
 	}
 	rest := fs.Args()
@@ -219,6 +263,9 @@ func cmdSpawn(cfg *config.Config, args []string) error {
 		Timeout:  *timeoutFlag,
 	})
 	if err != nil {
+		if res != nil && res.Session != nil {
+			fmt.Fprintf(os.Stderr, "relay: session handle %q was created (inspect with `relay ls` / `relay read %s` or clean up with `relay kill %s`)\n", res.Session.Name, res.Session.Name, res.Session.Name)
+		}
 		return err
 	}
 
@@ -241,10 +288,13 @@ func cmdSpawn(cfg *config.Config, args []string) error {
 }
 
 func cmdSend(cfg *config.Config, args []string) error {
-	args = reorderFlags(args,
+	reordered, err := reorderFlags(args,
 		map[string]bool{"f": true, "context-file": true, "t": true, "timeout": true},
-		map[string]bool{"bg": true, "stdin": true, "json": true},
+		map[string]bool{"bg": true, "stdin": true, "json": true, "h": true, "help": true},
 	)
+	if err != nil {
+		return err
+	}
 
 	fs := flag.NewFlagSet("send", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
@@ -256,7 +306,7 @@ func cmdSend(cfg *config.Config, args []string) error {
 	stdinFlag := fs.Bool("stdin", false, "Read prompt from stdin")
 	jsonFlag := fs.Bool("json", false, "Output JSON")
 
-	if err := fs.Parse(args); err != nil {
+	if err := fs.Parse(reordered); err != nil {
 		return err
 	}
 	rest := fs.Args()
@@ -293,36 +343,42 @@ func cmdSend(cfg *config.Config, args []string) error {
 }
 
 func cmdWait(cfg *config.Config, args []string) error {
-	var name string
-	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
-		name = args[0]
-		args = args[1:]
+	reordered, err := reorderFlags(args,
+		map[string]bool{"t": true, "timeout": true},
+		map[string]bool{"all": true, "any": true, "json": true, "h": true, "help": true},
+	)
+	if err != nil {
+		return err
 	}
 
 	fs := flag.NewFlagSet("wait", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
-	allFlag := fs.Bool("all", false, "Wait for all active sessions")
-	anyFlag := fs.Bool("any", false, "Wait for the next active session to finish")
+	allFlag := fs.Bool("all", false, "Wait for all active hc sessions spawned by this terminal")
+	anyFlag := fs.Bool("any", false, "Wait for the next active hc session spawned by this terminal")
 	timeoutFlag := fs.Int("timeout", 0, "Timeout in seconds")
 	fs.IntVar(timeoutFlag, "t", 0, "Timeout in seconds")
 	jsonFlag := fs.Bool("json", false, "Output JSON")
 
-	if err := fs.Parse(args); err != nil {
+	if err := fs.Parse(reordered); err != nil {
 		return err
 	}
+	rest := fs.Args()
 	if *allFlag && *anyFlag {
 		return fmt.Errorf("cannot specify both --all and --any")
+	}
+	if (*allFlag || *anyFlag) && len(rest) > 0 {
+		return fmt.Errorf("cannot combine --all/--any with session name %q", rest[0])
 	}
 
 	if *allFlag {
 		results, err := backend.WaitAll(cfg, *timeoutFlag)
-		if err != nil {
+		if *jsonFlag {
+			if jerr := printJSON(results); jerr != nil {
+				return jerr
+			}
 			return err
 		}
-		if *jsonFlag {
-			return printJSON(results)
-		}
-		if len(results) == 0 {
+		if len(results) == 0 && err == nil {
 			fmt.Println("No active sessions to wait for.")
 			return nil
 		}
@@ -332,19 +388,19 @@ func cmdWait(cfg *config.Config, args []string) error {
 			}
 			printTurnResult(r)
 		}
-		return nil
+		return err
 	}
 
 	if *anyFlag {
 		results, err := backend.WaitAny(cfg, *timeoutFlag)
-		if err != nil {
+		if *jsonFlag {
+			if jerr := printJSON(results); jerr != nil {
+				return jerr
+			}
 			return err
 		}
-		if *jsonFlag {
-			return printJSON(results)
-		}
-		if len(results) == 0 {
-			fmt.Println("No active sessions to wait for.")
+		if len(results) == 0 && err == nil {
+			fmt.Println("No completed child turn.")
 			return nil
 		}
 		for i, r := range results {
@@ -353,17 +409,13 @@ func cmdWait(cfg *config.Config, args []string) error {
 			}
 			printTurnResult(r)
 		}
-		return nil
+		return err
 	}
 
-	rest := fs.Args()
-	if name == "" {
-		if len(rest) < 1 {
-			return fmt.Errorf("usage: relay wait [flags] <name> | --all | --any")
-		}
-		name = rest[0]
+	if len(rest) != 1 {
+		return fmt.Errorf("usage: relay wait [flags] <name> | --all | --any")
 	}
-	out, sess, err := backend.Wait(cfg, name, *timeoutFlag)
+	out, sess, err := backend.Wait(cfg, rest[0], *timeoutFlag)
 	if err != nil {
 		return err
 	}
@@ -379,10 +431,12 @@ func cmdWait(cfg *config.Config, args []string) error {
 }
 
 func cmdRead(args []string) error {
-	var name string
-	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
-		name = args[0]
-		args = args[1:]
+	reordered, err := reorderFlags(args,
+		map[string]bool{"n": true, "lines": true},
+		map[string]bool{"raw": true, "json": true, "h": true, "help": true},
+	)
+	if err != nil {
+		return err
 	}
 
 	fs := flag.NewFlagSet("read", flag.ContinueOnError)
@@ -392,16 +446,14 @@ func cmdRead(args []string) error {
 	rawFlag := fs.Bool("raw", false, "Print raw terminal output without cleaning or header")
 	jsonFlag := fs.Bool("json", false, "Output JSON")
 
-	if err := fs.Parse(args); err != nil {
+	if err := fs.Parse(reordered); err != nil {
 		return err
 	}
 	rest := fs.Args()
-	if name == "" {
-		if len(rest) < 1 {
-			return fmt.Errorf("usage: relay read <name> [flags]")
-		}
-		name = rest[0]
+	if len(rest) != 1 {
+		return fmt.Errorf("usage: relay read <name> [flags]")
 	}
+	name := rest[0]
 
 	if *rawFlag {
 		sess, err := state.Get(name)
@@ -419,7 +471,7 @@ func cmdRead(args []string) error {
 				out = string(rawBytes)
 			} else {
 				out, sess, err = backend.Read(name, lines)
-				if err != nil {
+				if err != nil && out == "" {
 					return err
 				}
 			}
@@ -440,8 +492,11 @@ func cmdRead(args []string) error {
 	}
 
 	out, sess, err := backend.Read(name, *linesFlag)
-	if err != nil {
+	if err != nil && out == "" {
 		return err
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "relay: note: %v\n", err)
 	}
 	res := &backend.TurnResult{
 		Session: sess,
@@ -455,7 +510,7 @@ func cmdRead(args []string) error {
 }
 
 func cmdAttach(cfg *config.Config, args []string) error {
-	if len(args) < 1 {
+	if len(args) != 1 {
 		return fmt.Errorf("usage: relay attach <name>")
 	}
 	return backend.Attach(cfg, args[0])
@@ -468,6 +523,9 @@ func cmdList(args []string) error {
 
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("usage: relay ls [--json]")
 	}
 
 	sessions, err := backend.Reconcile()
@@ -486,6 +544,9 @@ func cmdList(args []string) error {
 		status := s.Status
 		if status == "" {
 			status = "-"
+		}
+		if s.Activity == "busy" || s.Activity == "starting" || s.Activity == "attached" {
+			status = status + "/" + s.Activity
 		}
 		parts := []string{
 			status,
@@ -508,7 +569,7 @@ func cmdList(args []string) error {
 }
 
 func formatIdleAge(s *state.Session) string {
-	if s == nil {
+	if s == nil || s.Activity == "busy" || s.Activity == "starting" || s.Activity == "attached" {
 		return ""
 	}
 	ref := s.LastTurnAt
@@ -531,30 +592,33 @@ func formatIdleAge(s *state.Session) string {
 func cmdPrune(args []string) error {
 	fs := flag.NewFlagSet("prune", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
-	staleFlag := fs.String("stale", "", "Also kill and prune sessions idle for at least this duration (e.g. 30m, 2h)")
+	staleFlag := fs.String("stale", "", "Also kill and prune idle sessions older than this positive duration (e.g. 30m, 2h)")
 	jsonFlag := fs.Bool("json", false, "Output JSON")
 
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("`relay prune` is global and takes no session name arguments (use `relay kill %s` for a single session)", fs.Arg(0))
+	}
 
 	var maxIdle time.Duration
 	if strings.TrimSpace(*staleFlag) != "" {
 		d, err := time.ParseDuration(strings.TrimSpace(*staleFlag))
-		if err != nil {
-			return fmt.Errorf("invalid --stale duration %q (examples: 30m, 2h): %w", *staleFlag, err)
+		if err != nil || d <= 0 {
+			return fmt.Errorf("invalid --stale duration %q (must be positive, e.g. 30m, 2h)", *staleFlag)
 		}
 		maxIdle = d
 	}
 
-	pruned, err := backend.PruneOlderThan(maxIdle)
-	if err != nil {
+	results, err := backend.PruneOlderThan(maxIdle)
+	if *jsonFlag {
+		if jerr := printJSON(map[string]any{"pruned": results}); jerr != nil {
+			return jerr
+		}
 		return err
 	}
-	if *jsonFlag {
-		return printJSON(map[string]any{"pruned": pruned})
-	}
-	if len(pruned) == 0 {
+	if len(results) == 0 && err == nil {
 		if maxIdle > 0 {
 			fmt.Printf("No exited or stale (>= %s) sessions to prune.\n", maxIdle)
 		} else {
@@ -562,39 +626,65 @@ func cmdPrune(args []string) error {
 		}
 		return nil
 	}
-	fmt.Printf("Pruned %d session(s):\n", len(pruned))
-	for _, name := range pruned {
-		fmt.Printf("  - %s\n", name)
+	printKillResults(results)
+	return err
+}
+
+func printKillResults(results []*backend.KillResult) {
+	for _, info := range results {
+		fmt.Printf("Killed %s\n", info.Name)
+		if info.WorktreeRemoved {
+			if info.WorktreeBranch != "" {
+				fmt.Printf("  worktree removed (%s)\n", info.WorktreeBranch)
+			} else {
+				fmt.Println("  worktree removed")
+			}
+		} else if info.WorktreeKept {
+			fmt.Printf("  worktree kept: branch %s at %s\n", info.WorktreeBranch, info.WorktreePath)
+		}
+		if info.Note != "" {
+			fmt.Printf("  note: %s\n", info.Note)
+		}
 	}
-	return nil
 }
 
 func cmdKill(args []string) error {
-	fs := flag.NewFlagSet("kill", flag.ContinueOnError)
-	fs.SetOutput(os.Stderr)
-	allFlag := fs.Bool("all", false, "Kill all active sessions")
-	jsonFlag := fs.Bool("json", false, "Output JSON")
-
-	if err := fs.Parse(args); err != nil {
+	reordered, err := reorderFlags(args,
+		nil,
+		map[string]bool{"all": true, "json": true, "h": true, "help": true},
+	)
+	if err != nil {
 		return err
 	}
+
+	fs := flag.NewFlagSet("kill", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	allFlag := fs.Bool("all", false, "Kill all active sessions across all projects")
+	jsonFlag := fs.Bool("json", false, "Output JSON")
+
+	if err := fs.Parse(reordered); err != nil {
+		return err
+	}
+	rest := fs.Args()
+	if *allFlag && len(rest) > 0 {
+		return fmt.Errorf("cannot combine --all with session names (%s)", strings.Join(rest, ", "))
+	}
 	if *allFlag {
-		killed, err := backend.KillAll()
-		if err != nil {
-			return err
-		}
+		results, kerr := backend.KillAll()
 		if *jsonFlag {
-			return printJSON(map[string]any{"killed": killed})
+			if jerr := printJSON(results); jerr != nil {
+				return jerr
+			}
+			return kerr
 		}
-		if len(killed) == 0 {
+		if len(results) == 0 && kerr == nil {
 			fmt.Println("No sessions to kill.")
 			return nil
 		}
-		fmt.Printf("Killed %d session(s): %s\n", len(killed), strings.Join(killed, ", "))
-		return nil
+		printKillResults(results)
+		return kerr
 	}
 
-	rest := fs.Args()
 	if len(rest) < 1 {
 		return fmt.Errorf("usage: relay kill [--all] <name>...")
 	}
@@ -602,35 +692,19 @@ func cmdKill(args []string) error {
 	var results []*backend.KillResult
 	var errs []string
 	for _, name := range rest {
-		info, err := backend.KillWithInfo(name)
-		if err != nil {
-			errs = append(errs, fmt.Sprintf("%s: %v", name, err))
+		info, kerr := backend.KillWithInfo(name)
+		if kerr != nil {
+			errs = append(errs, fmt.Sprintf("%s: %v", name, kerr))
 			continue
 		}
 		results = append(results, info)
 	}
 	if *jsonFlag {
-		if len(results) == 1 && len(errs) == 0 {
-			_ = printJSON(results[0])
-		} else {
-			_ = printJSON(results)
+		if jerr := printJSON(results); jerr != nil {
+			return jerr
 		}
 	} else {
-		for _, info := range results {
-			fmt.Printf("Killed %s\n", info.Name)
-			if info.WorktreeRemoved {
-				if info.WorktreeBranch != "" {
-					fmt.Printf("  worktree removed (%s)\n", info.WorktreeBranch)
-				} else {
-					fmt.Println("  worktree removed")
-				}
-			} else if info.WorktreeKept {
-				fmt.Printf("  worktree kept: branch %s at %s\n", info.WorktreeBranch, info.WorktreePath)
-			}
-			if info.Note != "" {
-				fmt.Printf("  note: %s\n", info.Note)
-			}
-		}
+		printKillResults(results)
 	}
 	if len(errs) > 0 {
 		return fmt.Errorf("failed to kill: %s", strings.Join(errs, "; "))
@@ -646,19 +720,22 @@ func cmdKillAll(args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	killed, err := backend.KillAll()
-	if err != nil {
-		return err
+	if fs.NArg() > 0 {
+		return fmt.Errorf("`relay kill-all` takes no session name arguments (use `relay kill %s` for specific sessions)", fs.Arg(0))
 	}
+	results, kerr := backend.KillAll()
 	if *jsonFlag {
-		return printJSON(map[string]any{"killed": killed})
+		if jerr := printJSON(results); jerr != nil {
+			return jerr
+		}
+		return kerr
 	}
-	if len(killed) == 0 {
+	if len(results) == 0 && kerr == nil {
 		fmt.Println("No sessions to kill.")
 		return nil
 	}
-	fmt.Printf("Killed %d session(s): %s\n", len(killed), strings.Join(killed, ", "))
-	return nil
+	printKillResults(results)
+	return kerr
 }
 
 func cmdModels(cfg *config.Config, args []string) error {
@@ -670,8 +747,24 @@ func cmdModels(cfg *config.Config, args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("usage: relay models [--all] [--json]")
+	}
 	if *jsonFlag {
-		return printJSON(cfg.Brands)
+		if *allFlag {
+			return printJSON(cfg.Brands)
+		}
+		summary := map[string]any{}
+		for _, k := range cfg.OrderedBrands() {
+			b := cfg.Brands[k]
+			summary[k] = map[string]any{
+				"default":       b.Default,
+				"effort":        cfg.ResolveEffort(k, b.Default, ""),
+				"aliases":       b.Aliases,
+				"model_efforts": b.ModelEfforts,
+			}
+		}
+		return printJSON(summary)
 	}
 	for _, k := range cfg.OrderedBrands() {
 		b := cfg.Brands[k]
@@ -718,7 +811,7 @@ func cmdModels(cfg *config.Config, args []string) error {
 	return nil
 }
 
-func cmdEffort(cfg *config.Config, args []string) error {
+func cmdEffort(_ *config.Config, args []string) error {
 	if len(args) != 3 {
 		return fmt.Errorf("usage: relay effort <agent> <model|alias> <level|none>")
 	}
@@ -726,41 +819,38 @@ func cmdEffort(cfg *config.Config, args []string) error {
 	if err != nil {
 		return err
 	}
-	model, err := cfg.ResolveModel(brand, args[1])
+
+	var model, savedLevel string
+	var cleared bool
+	_, err = config.Update(func(live *config.Config) error {
+		var rerr error
+		model, rerr = live.ResolveModel(brand, args[1])
+		if rerr != nil {
+			return rerr
+		}
+		level := strings.ToLower(strings.TrimSpace(args[2]))
+		switch level {
+		case "none", "default", "clear":
+			live.SetModelEffort(brand, model, "")
+			cleared = true
+			return nil
+		}
+		valid, verr := live.ValidateEffort(brand, model, level)
+		if verr != nil {
+			return verr
+		}
+		live.SetModelEffort(brand, model, valid)
+		savedLevel = valid
+		return nil
+	})
 	if err != nil {
 		return err
 	}
-	level := strings.ToLower(strings.TrimSpace(args[2]))
-	switch level {
-	case "none", "default", "clear":
-		cfg.SetModelEffort(brand, model, "")
-		if err := config.Save(cfg); err != nil {
-			return err
-		}
+	if cleared {
 		fmt.Printf("Cleared effort for %s/%s (using CLI default)\n", brand, model)
 		return nil
 	}
-
-	supported := cfg.SupportedEfforts(brand, model)
-	if len(supported) == 0 {
-		return fmt.Errorf("%s/%s does not support effort levels", brand, model)
-	}
-	valid := false
-	for _, s := range supported {
-		if strings.EqualFold(s, level) {
-			level = s
-			valid = true
-			break
-		}
-	}
-	if !valid {
-		return fmt.Errorf("invalid effort %q for %s/%s (supported: %s)", args[2], brand, model, strings.Join(supported, ", "))
-	}
-	cfg.SetModelEffort(brand, model, level)
-	if err := config.Save(cfg); err != nil {
-		return err
-	}
-	fmt.Printf("Set %s/%s effort → %s\n", brand, model, level)
+	fmt.Printf("Set %s/%s effort → %s\n", brand, model, savedLevel)
 	return nil
 }
 
@@ -771,24 +861,37 @@ func cmdSync(cfg *config.Config, args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	results := modelsync.All(cfg)
-	if *jsonFlag {
-		return printJSON(results)
+	if fs.NArg() > 0 {
+		return fmt.Errorf("usage: relay sync [--json]")
 	}
+	results, _, saveErr := modelsync.All(cfg)
+	if *jsonFlag {
+		if jerr := printJSON(results); jerr != nil {
+			return jerr
+		}
+		return saveErr
+	}
+	succeeded := 0
 	for _, r := range results {
 		if r.Err != nil {
-			fmt.Printf("%-10s error: %v\n", r.Brand, r.Err)
-		} else {
-			fmt.Printf("%-10s %d models (+%d new) from %s\n", r.Brand, r.Count, r.Added, r.Source)
+			fmt.Printf("%-10s skipped (%s): %v\n", r.Brand, r.Source, r.Err)
+			continue
 		}
+		succeeded++
+		fmt.Printf("%-10s synced %d models (+%d new) from %s\n", r.Brand, r.Count, r.Added, r.Source)
+	}
+	if saveErr != nil {
+		return fmt.Errorf("save synced config: %w", saveErr)
+	}
+	if succeeded == 0 && len(results) > 0 {
+		return fmt.Errorf("all model sync sources failed")
 	}
 	return nil
 }
 
 func cmdConfig(cfg *config.Config, args []string) error {
-	p, err := config.Path()
-	if err == nil {
-		fmt.Fprintf(os.Stderr, "# %s\n", p)
+	if len(args) > 0 {
+		return fmt.Errorf("usage: relay config")
 	}
 	return printJSON(cfg)
 }
@@ -854,7 +957,7 @@ func printTurnResult(res *backend.TurnResult) {
 		fmt.Printf("[%s]\n", strings.Join(parts, " | "))
 	}
 	if res.Output != "" {
-		fmt.Println(res.Output)
+		fmt.Println(backend.SanitizeDisplayText(res.Output))
 	} else if res.Running && res.Session != nil {
 		fmt.Printf("(running in background; use `relay wait %s` or `relay read %s`)\n", res.Session.Name, res.Session.Name)
 	}
@@ -874,14 +977,14 @@ Usage:
   relay spawn [flags] <agent> [prompt...] Spawn a new subagent session
   relay send [flags] <name> [prompt...]   Send a follow-up prompt to a session
   relay wait [flags] <name>               Wait for a session's current turn
-  relay wait --all [flags]                Wait for all active sessions
-  relay wait --any [flags]                Wait for the next active session to finish
+  relay wait --all [flags]                Wait for all active hc sessions of this terminal
+  relay wait --any [flags]                Wait for the next active hc session of this terminal
   relay read [flags] <name>               Read a session's latest output
-  relay attach <name>                     Attach to a session (hc: ctrl+q to detach; headless: interactive resume)
+  relay attach <name>                     Attach to a session (hc: ctrl+q detach · headless: interactive resume)
   relay ls [--json]                       List sessions with live status & stats
-  relay prune [--stale 2h] [--json]       Remove exited (and optionally stale) sessions from state
-  relay kill [--json] <name>... | --all   Terminate session(s) (and clean up worktree)
-  relay kill-all [--json]                 Terminate all sessions
+  relay prune [--stale 2h] [--json]       Globally remove exited (and optionally idle) sessions
+  relay kill [--json] <name>... | --all   Terminate session(s) (--all is global across all projects)
+  relay kill-all [--json]                 Globally terminate all sessions
   relay models [--all] [--json]           List active defaults, aliases, and efforts (--all for full list)
   relay effort <agent> <model> <level>    Set or clear (none/default/clear) per-model effort
   relay sync [--json]                     Sync available models from installed CLIs
@@ -895,7 +998,7 @@ Agents:
 Spawn flags:
   -m, --model <id|alias>   Model ID or configured alias
   -e, --effort <level>     Reasoning/thinking effort level
-  -n, --name <name>        Custom session name
+  -n, --name <name>        Custom session name (1-32 lowercase [a-z0-9_-])
   -C, --cwd <dir>          Working directory
   -b, --backend <mode>     Backend: auto, hc, or headless (default: auto)
       --bg                 Return immediately without waiting (hc backend only)
@@ -913,8 +1016,8 @@ Send flags:
       --json               Output JSON
 
 Wait flags:
-      --all                Wait for all active hc sessions
-      --any                Wait for the next active hc session to finish
+      --all                Wait for all active hc sessions spawned by this terminal
+      --any                Wait for the next active hc session spawned by this terminal
   -t, --timeout <sec>      Wait timeout in seconds
       --json               Output JSON
 

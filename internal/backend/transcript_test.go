@@ -61,8 +61,7 @@ func TestParseClaudeTranscriptFile(t *testing.T) {
 }
 
 func TestFindAndParseCodexTranscriptFile(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
+	home := isolateBackendTestEnv(t)
 	workDir := filepath.Join(home, "proj")
 	if err := os.MkdirAll(workDir, 0o755); err != nil {
 		t.Fatal(err)
@@ -121,5 +120,31 @@ func TestFindAndParseCodexTranscriptFile(t *testing.T) {
 	}
 	if got, _, ok := parseCodexTranscriptFile(interruptedPath); ok || got != "" {
 		t.Fatalf("expected interrupted turn to return ok=false, got (%q, %v)", got, ok)
+	}
+}
+
+func TestParsePiTranscriptSkipsOversizedLine(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "huge.jsonl")
+	hugePayload := make([]byte, maxTranscriptLineBytes+1024)
+	for i := range hugePayload {
+		hugePayload[i] = 'a'
+	}
+	f, err := os.Create(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = f.WriteString(`{"type":"message","message":{"role":"user","content":"turn 1"}}` + "\n")
+	_, _ = f.WriteString(`{"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"old answer"}]}}` + "\n")
+	_, _ = f.WriteString(`{"type":"message","message":{"role":"toolResult","content":"`)
+	_, _ = f.Write(hugePayload)
+	_, _ = f.WriteString(`"}}` + "\n")
+	_, _ = f.WriteString(`{"type":"message","message":{"role":"user","content":"turn 2"}}` + "\n")
+	_, _ = f.WriteString(`{"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"fresh answer after huge tool"}]}}` + "\n")
+	_ = f.Close()
+
+	reply, _, ok := parsePiTranscriptFile(p)
+	if !ok || reply != "fresh answer after huge tool" {
+		t.Fatalf("got (%q, %v), want fresh answer after oversized line", reply, ok)
 	}
 }

@@ -108,8 +108,11 @@ func TestCmdWaitValidation(t *testing.T) {
 func TestReorderFlags(t *testing.T) {
 	valFlags := map[string]bool{"m": true, "model": true, "n": true}
 	boolFlags := map[string]bool{"bg": true, "worktree": true}
-	got := reorderFlags([]string{"claude", "summarize this", "-m", "haiku", "--bg"}, valFlags, boolFlags)
-	want := []string{"-m", "haiku", "--bg", "claude", "summarize this"}
+	got, err := reorderFlags([]string{"claude", "summarize this", "-m", "haiku", "--bg"}, valFlags, boolFlags)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	want := []string{"-m", "haiku", "--bg", "--", "claude", "summarize this"}
 	if len(got) != len(want) {
 		t.Fatalf("got %v, want %v", got, want)
 	}
@@ -119,8 +122,18 @@ func TestReorderFlags(t *testing.T) {
 		}
 	}
 
-	got2 := reorderFlags([]string{"claude", "--", "-m", "not-a-flag"}, valFlags, boolFlags)
-	if len(got2) != 4 || got2[2] != "-m" {
-		t.Fatalf("got2=%v, want flags after -- untouched", got2)
+	// Unknown flag like misspelled --worktre must fail instead of silently becoming prompt text!
+	if _, err := reorderFlags([]string{"pi", "--worktre", "task"}, valFlags, boolFlags); err == nil {
+		t.Fatalf("expected error for misspelled flag --worktre")
+	}
+
+	// "--" separator is consumed cleanly so prompts starting with "-" pass through verbatim.
+	got2, err := reorderFlags([]string{"claude", "--", "--bg"}, valFlags, boolFlags)
+	if err != nil {
+		t.Fatalf("unexpected error after --: %v", err)
+	}
+	want2 := []string{"--", "claude", "--bg"}
+	if len(got2) != len(want2) || got2[2] != "--bg" {
+		t.Fatalf("got2=%v, want %v", got2, want2)
 	}
 }

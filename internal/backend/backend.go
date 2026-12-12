@@ -1,13 +1,13 @@
 package backend
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -18,6 +18,15 @@ import (
 
 const defaultMaxRelayDepth = 2
 
+func relayMaxDepth() int {
+	if raw := strings.TrimSpace(os.Getenv("RELAY_MAX_DEPTH")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			return n
+		}
+	}
+	return defaultMaxRelayDepth
+}
+
 func checkAndNextRelayDepth() (int, error) {
 	cur := 0
 	if raw := strings.TrimSpace(os.Getenv("RELAY_DEPTH")); raw != "" {
@@ -25,21 +34,25 @@ func checkAndNextRelayDepth() (int, error) {
 			cur = n
 		}
 	}
-	maxDepth := defaultMaxRelayDepth
-	if raw := strings.TrimSpace(os.Getenv("RELAY_MAX_DEPTH")); raw != "" {
-		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
-			maxDepth = n
-		}
-	}
+	maxDepth := relayMaxDepth()
 	if cur >= maxDepth {
 		return 0, fmt.Errorf("max relay recursion depth (%d) reached (RELAY_DEPTH=%d); refusing to spawn nested subagent (override with RELAY_MAX_DEPTH)", maxDepth, cur)
 	}
 	return cur + 1, nil
 }
 
+// relayDepthEnvArgs returns KEY=VALUE entries to propagate depth limits across backends.
+func relayDepthEnvArgs(nextDepth int) []string {
+	out := []string{fmt.Sprintf("RELAY_DEPTH=%d", nextDepth)}
+	if raw := strings.TrimSpace(os.Getenv("RELAY_MAX_DEPTH")); raw != "" {
+		out = append(out, "RELAY_MAX_DEPTH="+raw)
+	}
+	return out
+}
+
 // SpawnOpts configures a new subagent spawn.
 type SpawnOpts struct {
-	Brand    string // normalized brand: pi, codex, claude, agy, opencode
+	Brand    string // normalized agent: pi, codex, claude, agy, opencode
 	Model    string // resolved model ID
 	Effort   string // optional effort override
 	Name     string // optional session name (auto-generated if empty)
@@ -50,10 +63,12 @@ type SpawnOpts struct {
 	Worktree bool   // create an isolated git worktree for this session
 	Timeout  int    // seconds
 
-	worktreePath   string
-	worktreeBranch string
-	worktreeRepo   string
-	nextDepth      int
+	generation         string
+	worktreePath       string
+	worktreeBranch     string
+	worktreeRepo       string
+	worktreeBaseCommit string
+	nextDepth          int
 }
 
 // SendOpts configures a follow-up turn to an existing subagent.
@@ -71,7 +86,7 @@ type TurnResult struct {
 	Running bool           `json:"running,omitempty"`
 }
 
-// DetectBackend resolves "auto" to "hc" when running inside Herdr, else "headless".
+// DetectBackend resolves "auto" to "hc" when running inside Herdr and `hc` is in PATH, else "headless".
 func DetectBackend(requested string) (string, error) {
 	switch strings.ToLower(strings.TrimSpace(requested)) {
 	case "", "auto":
@@ -91,18 +106,6 @@ func DetectBackend(requested string) (string, error) {
 	default:
 		return "", fmt.Errorf("unknown backend %q (supported: auto, hc, headless)", requested)
 	}
-}
-
-var nonSlugRe = regexp.MustCompile(`[^a-z0-9_-]+`)
-
-func sanitizeName(raw string) string {
-	s := strings.ToLower(strings.TrimSpace(raw))
-	s = nonSlugRe.ReplaceAllString(s, "-")
-	s = strings.Trim(s, "-_")
-	if len(s) > 32 {
-		s = s[:32]
-	}
-	return s
 }
 
 func generateName(brand string) string {
@@ -146,26 +149,46 @@ func Spawn(cfg *config.Config, opts SpawnOpts) (*TurnResult, error) {
 	if !ok {
 		return nil, fmt.Errorf("agent %q not configured", opts.Brand)
 	}
-	opts.Effort = cfg.ResolveEffort(opts.Brand, opts.Model, opts.Effort)
+	if strings.TrimSpace(brandCfg.Command) == "" {
+		return nil, fmt.Errorf("agent %q has no command configured", opts.Brand)
+	}
 
-	// Reserve the session name atomically BEFORE creating any worktree or spawning any process.
-	explicitName := sanitizeName(opts.Name)
+	// Validate explicit effort against synced/known model capabilities before launching.
+	if strings.TrimSpace(opts.Effort) != "" {
+		validEff, err := cfg.ValidateEffort(opts.Brand, opts.Model, opts.Effort)
+		if err != nil {
+			return nil, err
+		}
+		opts.Effort = validEff
+	} else {
+		opts.Effort = cfg.ResolveEffort(opts.Brand, opts.Model, "")
+	}
+
+	// Reserve session name atomically BEFORE creating any worktree or spawning any process.
+	gen := state.NewGeneration()
+	opts.generation = gen
 	now := time.Now()
-	var reserved *state.Session
-	if explicitName != "" {
-		opts.Name = explicitName
-		reserved = &state.Session{
-			Name:       opts.Name,
-			Brand:      opts.Brand,
-			Model:      opts.Model,
-			Effort:     opts.Effort,
-			Backend:    chosenBackend,
-			Status:     "alive",
-			CWD:        opts.CWD,
-			Turns:      1,
-			CreatedAt:  now,
-			LastTurnAt: now,
-			LastPrompt: opts.Prompt,
+	if strings.TrimSpace(opts.Name) != "" {
+		name := strings.TrimSpace(opts.Name)
+		if err := state.ValidateName(name); err != nil {
+			return nil, err
+		}
+		opts.Name = name
+		reserved := &state.Session{
+			Name:          opts.Name,
+			Generation:    gen,
+			Brand:         opts.Brand,
+			Model:         opts.Model,
+			Effort:        opts.Effort,
+			Backend:       chosenBackend,
+			Status:        "alive",
+			Activity:      "starting",
+			CWD:           opts.CWD,
+			Turns:         0,
+			CreatedAt:     now,
+			LastTurnAt:    now,
+			TurnStartedAt: now,
+			LastPrompt:    opts.Prompt,
 		}
 		if err := state.PutNew(reserved); err != nil {
 			return nil, err
@@ -174,18 +197,21 @@ func Spawn(cfg *config.Config, opts SpawnOpts) (*TurnResult, error) {
 		var putErr error
 		for i := 0; i < 8; i++ {
 			opts.Name = generateName(opts.Brand)
-			reserved = &state.Session{
-				Name:       opts.Name,
-				Brand:      opts.Brand,
-				Model:      opts.Model,
-				Effort:     opts.Effort,
-				Backend:    chosenBackend,
-				Status:     "alive",
-				CWD:        opts.CWD,
-				Turns:      1,
-				CreatedAt:  now,
-				LastTurnAt: now,
-				LastPrompt: opts.Prompt,
+			reserved := &state.Session{
+				Name:          opts.Name,
+				Generation:    gen,
+				Brand:         opts.Brand,
+				Model:         opts.Model,
+				Effort:        opts.Effort,
+				Backend:       chosenBackend,
+				Status:        "alive",
+				Activity:      "starting",
+				CWD:           opts.CWD,
+				Turns:         0,
+				CreatedAt:     now,
+				LastTurnAt:    now,
+				TurnStartedAt: now,
+				LastPrompt:    opts.Prompt,
 			}
 			putErr = state.PutNew(reserved)
 			if putErr == nil {
@@ -197,59 +223,98 @@ func Spawn(cfg *config.Config, opts SpawnOpts) (*TurnResult, error) {
 		}
 	}
 
-	// Roll back reserved state (and any created worktree) if setup or launch fails.
-	rollback := func() {
-		_ = state.Delete(opts.Name)
+	// Pre-launch rollback: ONLY used before any child process has had a chance to write files.
+	preLaunchRollback := func() {
+		_ = state.DeleteGeneration(opts.Name, gen)
 		if opts.worktreePath != "" && opts.worktreeRepo != "" {
 			rollbackWorktree(opts.worktreeRepo, opts.worktreePath, opts.worktreeBranch)
 		}
 	}
 
 	if opts.Worktree {
-		wtPath, wtBranch, repoRoot, err := setupWorktree(opts.CWD, opts.Name)
+		wtPath, wtBranch, repoRoot, baseCommit, err := setupWorktree(opts.CWD, opts.Name)
 		if err != nil {
-			rollback()
+			preLaunchRollback()
 			return nil, err
 		}
 		opts.CWD = wtPath
 		opts.worktreePath = wtPath
 		opts.worktreeBranch = wtBranch
 		opts.worktreeRepo = repoRoot
-		_, _ = state.UpdateExisting(opts.Name, func(s *state.Session) {
+		opts.worktreeBaseCommit = baseCommit
+		// Require confirmed worktree registration before launching any child process.
+		if _, err := state.UpdateGeneration(opts.Name, gen, func(s *state.Session) {
 			s.CWD = wtPath
 			s.WorktreePath = wtPath
 			s.WorktreeBranch = wtBranch
 			s.WorktreeRepo = repoRoot
-		})
+			s.WorktreeBaseCommit = baseCommit
+		}); err != nil {
+			preLaunchRollback()
+			return nil, fmt.Errorf("register worktree state: %w", err)
+		}
 	}
 
 	var res *TurnResult
+	var launched bool
 	if chosenBackend == "hc" {
-		res, err = spawnHC(brandCfg, opts)
+		res, launched, err = spawnHC(brandCfg, opts)
 	} else {
 		if opts.BG {
 			fmt.Fprintln(os.Stderr, "relay: note: --bg is only asynchronous on the Herdr (hc) backend; running synchronously on headless")
 		}
-		res, err = spawnHeadless(brandCfg, opts)
+		res, launched, err = spawnHeadless(brandCfg, opts)
 	}
-	if err != nil && (res == nil || !res.Running) {
-		rollback()
-		return nil, err
+	if err != nil {
+		if !launched {
+			// Safe to roll back: child process never started.
+			preLaunchRollback()
+			return nil, err
+		}
+		// Child process WAS started and may have edited files or created commits.
+		// NEVER force-delete its worktree! Preserve recovery details clearly.
+		if opts.worktreePath != "" {
+			return res, fmt.Errorf("%w (worktree preserved at %s on branch %s; inspect or clean up with `relay kill %s`)", err, opts.worktreePath, opts.worktreeBranch, opts.Name)
+		}
+		return res, err
 	}
-	return res, err
+	return res, nil
 }
 
 // Send delivers a follow-up prompt to an existing live/resumable session,
 // serialized per session so concurrent sends never race on one CLI session ID.
 func Send(cfg *config.Config, opts SendOpts) (*TurnResult, error) {
+	if err := state.ValidateName(opts.Name); err != nil {
+		return nil, err
+	}
+	nextDepth, err := checkAndNextRelayDepth()
+	if err != nil {
+		return nil, err
+	}
 	if opts.Timeout <= 0 {
 		opts.Timeout = cfg.DefaultTimeout
 	}
+
+	// Verify existence before touching any per-session lock file.
+	if _, err := state.Get(opts.Name); err != nil {
+		return nil, err
+	}
+
+	lockCtx := context.Background()
+	var cancel context.CancelFunc
+	if opts.Timeout > 0 {
+		lockCtx, cancel = context.WithTimeout(lockCtx, time.Duration(opts.Timeout)*time.Second)
+		defer cancel()
+	}
+
 	var res *TurnResult
-	err := state.WithSessionLock(opts.Name, func() error {
+	err = state.WithSessionLock(lockCtx, opts.Name, func() error {
 		sess, err := state.Get(opts.Name)
 		if err != nil {
 			return err
+		}
+		if sess.Status == "exited" {
+			return fmt.Errorf("session %q has exited (run `relay prune` or spawn a new session)", sess.Name)
 		}
 		brandCfg, ok := cfg.Brands[sess.Brand]
 		if !ok {
@@ -258,14 +323,17 @@ func Send(cfg *config.Config, opts SendOpts) (*TurnResult, error) {
 		if sess.Backend == "hc" {
 			res, err = sendHC(sess, opts)
 		} else {
-			res, err = sendHeadless(brandCfg, sess, opts)
+			if opts.BG {
+				fmt.Fprintln(os.Stderr, "relay: note: --bg is only asynchronous on the Herdr (hc) backend; running synchronously on headless")
+			}
+			res, err = sendHeadless(brandCfg, sess, opts, nextDepth)
 		}
 		return err
 	})
 	return res, err
 }
 
-// Read inspects a session's latest output.
+// Read inspects a session's latest output without overwriting the canonical saved reply.
 func Read(name string, lines int) (string, *state.Session, error) {
 	sess, err := state.Get(name)
 	if err != nil {
@@ -277,12 +345,10 @@ func Read(name string, lines int) (string, *state.Session, error) {
 	if sess.Backend == "hc" {
 		out, err := readHC(sess.TerminalID, lines)
 		if err != nil {
-			return sess.LastOutput, sess, err
-		}
-		if updated, uerr := state.UpdateExisting(name, func(s *state.Session) {
-			s.LastOutput = out
-		}); uerr == nil {
-			sess = updated
+			if sess.LastOutput != "" {
+				return sess.LastOutput, sess, fmt.Errorf("live read failed (%v); showing cached reply", err)
+			}
+			return "", sess, err
 		}
 		return out, sess, nil
 	}
@@ -306,12 +372,22 @@ func Wait(cfg *config.Config, name string, timeout int) (string, *state.Session,
 		if err != nil {
 			return "", sess, err
 		}
-		updated, uerr := state.UpdateExisting(name, func(s *state.Session) {
+		now := time.Now()
+		updated, uerr := state.UpdateGeneration(name, sess.Generation, func(s *state.Session) {
 			if reply != s.LastOutput {
-				s.LastTurnAt = time.Now()
+				s.LastTurnAt = now
+				if !s.TurnStartedAt.IsZero() {
+					dur := now.Sub(s.TurnStartedAt).Milliseconds()
+					if dur > 0 {
+						s.LastDurationMs = dur
+						s.TotalDurationMs += dur
+					}
+					s.TurnStartedAt = time.Time{}
+				}
 			}
 			s.LastOutput = reply
 			s.Status = "alive"
+			s.Activity = "idle"
 			applyCapturedMeta(s, sess)
 		})
 		if uerr != nil {
@@ -328,22 +404,32 @@ func Kill(name string) error {
 	return err
 }
 
-// KillAll terminates all tracked sessions.
-func KillAll() ([]string, error) {
+// KillAll terminates all tracked sessions, returning full per-session results (including retained worktrees) and any errors.
+func KillAll() ([]*KillResult, error) {
 	st, err := state.Load()
 	if err != nil {
 		return nil, err
 	}
-	var killed []string
-	var firstErr error
-	for _, sess := range st.List() {
-		if _, err := KillWithInfo(sess.Name); err != nil {
-			if firstErr == nil {
-				firstErr = err
-			}
+	return KillGenerations(st.List())
+}
+
+// KillGenerations terminates an exact snapshot of sessions (verified by generation).
+func KillGenerations(targets []*state.Session) ([]*KillResult, error) {
+	var results []*KillResult
+	var errs []string
+	for _, sess := range targets {
+		if sess == nil {
 			continue
 		}
-		killed = append(killed, sess.Name)
+		res, err := killWithGeneration(sess.Name, sess.Generation)
+		if err != nil {
+			errs = append(errs, fmt.Sprintf("%s: %v", sess.Name, err))
+			continue
+		}
+		results = append(results, res)
 	}
-	return killed, firstErr
+	if len(errs) > 0 {
+		return results, fmt.Errorf("%s", strings.Join(errs, "; "))
+	}
+	return results, nil
 }

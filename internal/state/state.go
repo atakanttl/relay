@@ -1,11 +1,15 @@
 package state
 
 import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"syscall"
@@ -15,32 +19,60 @@ import (
 // ErrNotFound is returned when a session does not exist (or was killed while a turn was running).
 var ErrNotFound = errors.New("session not found")
 
+// ErrGenerationMismatch is returned when a session name was recycled by a newer spawn.
+var ErrGenerationMismatch = errors.New("session generation mismatch")
+
+// ErrInvalidName is returned when a session handle does not match the canonical safe grammar.
+var ErrInvalidName = errors.New("invalid session name")
+
+var validNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,31}$`)
+
+// ValidateName enforces a safe canonical session name (prevents path traversal and ambiguous lookups).
+func ValidateName(name string) error {
+	if !validNameRe.MatchString(name) {
+		return fmt.Errorf("%w %q: must be 1-32 lowercase letters, digits, '-' or '_' starting with a letter or digit", ErrInvalidName, name)
+	}
+	return nil
+}
+
+// NewGeneration creates an immutable unique ID for a single session lifetime.
+func NewGeneration() string {
+	var b [8]byte
+	_, _ = rand.Read(b[:])
+	return hex.EncodeToString(b[:])
+}
+
 // Session represents a live or resumable subagent spawned by relay.
 type Session struct {
-	Name             string    `json:"name"`
-	Brand            string    `json:"brand"`
-	Model            string    `json:"model"`
-	Effort           string    `json:"effort,omitempty"`
-	Backend          string    `json:"backend"`                    // "hc" or "headless"
-	Status           string    `json:"status,omitempty"`           // "alive" or "exited"
-	CWD              string    `json:"cwd"`
-	TerminalID       string    `json:"terminal_id,omitempty"`      // hc terminal address/name
-	ParentTerminalID string    `json:"parent_terminal_id,omitempty"` // hc caller terminal ID
-	SessionID        string    `json:"session_id,omitempty"`       // CLI session/conversation/thread ID
-	TranscriptPath   string    `json:"transcript_path,omitempty"`  // structured JSONL transcript file
-	WorktreePath     string    `json:"worktree_path,omitempty"`
-	WorktreeBranch   string    `json:"worktree_branch,omitempty"`
-	WorktreeRepo     string    `json:"worktree_repo,omitempty"`
-	Turns            int       `json:"turns"`
-	CreatedAt        time.Time `json:"created_at"`
-	LastTurnAt       time.Time `json:"last_turn_at"`
-	LastPrompt       string    `json:"last_prompt,omitempty"`
-	LastOutput       string    `json:"last_output,omitempty"`
-	LastDurationMs   int64     `json:"last_duration_ms,omitempty"`
-	TotalDurationMs  int64     `json:"total_duration_ms,omitempty"`
-	InputTokens      int       `json:"input_tokens,omitempty"`
-	OutputTokens     int       `json:"output_tokens,omitempty"`
-	CostUSD          float64   `json:"cost_usd,omitempty"`
+	Name               string    `json:"name"`
+	Generation         string    `json:"generation,omitempty"`
+	Brand              string    `json:"brand"`
+	Model              string    `json:"model"`
+	Effort             string    `json:"effort,omitempty"`
+	Backend            string    `json:"backend"`                      // "hc" or "headless"
+	Status             string    `json:"status,omitempty"`             // "alive" or "exited"
+	Activity           string    `json:"activity,omitempty"`           // "starting", "busy", "idle", "attached"
+	WorkerPID          int       `json:"worker_pid,omitempty"`         // active headless worker process group leader PID
+	CWD                string    `json:"cwd"`
+	TerminalID         string    `json:"terminal_id,omitempty"`        // hc terminal address
+	ParentTerminalID   string    `json:"parent_terminal_id,omitempty"` // hc caller terminal ID
+	SessionID          string    `json:"session_id,omitempty"`         // CLI session/conversation/thread ID
+	TranscriptPath     string    `json:"transcript_path,omitempty"`    // structured JSONL transcript file
+	WorktreePath       string    `json:"worktree_path,omitempty"`
+	WorktreeBranch     string    `json:"worktree_branch,omitempty"`
+	WorktreeRepo       string    `json:"worktree_repo,omitempty"`
+	WorktreeBaseCommit string    `json:"worktree_base_commit,omitempty"`
+	Turns              int       `json:"turns"`
+	CreatedAt          time.Time `json:"created_at"`
+	LastTurnAt         time.Time `json:"last_turn_at"`
+	TurnStartedAt      time.Time `json:"turn_started_at,omitempty"`
+	LastPrompt         string    `json:"last_prompt,omitempty"`
+	LastOutput         string    `json:"last_output,omitempty"`
+	LastDurationMs     int64     `json:"last_duration_ms,omitempty"`
+	TotalDurationMs    int64     `json:"total_duration_ms,omitempty"`
+	InputTokens        int       `json:"input_tokens,omitempty"`
+	OutputTokens       int       `json:"output_tokens,omitempty"`
+	CostUSD            float64   `json:"cost_usd,omitempty"`
 }
 
 // Store holds all tracked sessions on disk.
@@ -78,9 +110,13 @@ func TranscriptsDir() (string, error) {
 	return filepath.Join(dir, "transcripts"), nil
 }
 
-// WithSessionLock acquires an exclusive per-session flock so concurrent sends to
-// the same session serialize cleanly instead of racing on a single CLI session ID.
-func WithSessionLock(name string, fn func() error) error {
+// WithSessionLock acquires an exclusive per-session flock (respecting ctx deadline)
+// so concurrent operations on the same session serialize cleanly.
+// Lock files are kept stable (not unlinked while open) so concurrent waiters always lock the same inode.
+func WithSessionLock(ctx context.Context, name string, fn func() error) error {
+	if err := ValidateName(name); err != nil {
+		return err
+	}
 	dir, err := Dir()
 	if err != nil {
 		return err
@@ -96,21 +132,26 @@ func WithSessionLock(name string, fn func() error) error {
 	}
 	defer func() { _ = lf.Close() }()
 
-	if err := syscall.Flock(int(lf.Fd()), syscall.LOCK_EX); err != nil {
-		return fmt.Errorf("flock %s: %w", lockPath, err)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	for {
+		err := syscall.Flock(int(lf.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EAGAIN) {
+			return fmt.Errorf("flock %s: %w", lockPath, err)
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("session %q is busy: %w", name, ctx.Err())
+		case <-time.After(25 * time.Millisecond):
+		}
 	}
 	defer func() { _ = syscall.Flock(int(lf.Fd()), syscall.LOCK_UN) }()
 
 	return fn()
-}
-
-// RemoveSessionLock removes the per-session lock file when a session is killed.
-func RemoveSessionLock(name string) {
-	dir, err := Dir()
-	if err != nil {
-		return
-	}
-	_ = os.Remove(filepath.Join(dir, "locks", name+".lock"))
 }
 
 func withLock(shared bool, fn func(p string) error) error {
@@ -141,6 +182,27 @@ func withLock(shared bool, fn func(p string) error) error {
 	return fn(p)
 }
 
+func validateStore(p string, st *Store) error {
+	for key, sess := range st.Sessions {
+		if sess == nil {
+			return fmt.Errorf("corrupt state %s: session %q is null", p, key)
+		}
+		if sess.Name == "" {
+			sess.Name = key
+		}
+		if sess.Name != key {
+			return fmt.Errorf("corrupt state %s: session key %q does not match embedded name %q", p, key, sess.Name)
+		}
+		if err := ValidateName(key); err != nil {
+			return fmt.Errorf("corrupt state %s: %w", p, err)
+		}
+		if sess.Backend != "hc" && sess.Backend != "headless" {
+			return fmt.Errorf("corrupt state %s: session %q has invalid backend %q", p, key, sess.Backend)
+		}
+	}
+	return nil
+}
+
 func loadUnlocked(p string) (*Store, error) {
 	data, err := os.ReadFile(p)
 	if os.IsNotExist(err) {
@@ -155,6 +217,9 @@ func loadUnlocked(p string) (*Store, error) {
 	}
 	if st.Sessions == nil {
 		st.Sessions = map[string]*Session{}
+	}
+	if err := validateStore(p, &st); err != nil {
+		return nil, err
 	}
 	return &st, nil
 }
@@ -229,13 +294,22 @@ func Update(fn func(st *Store) error) error {
 }
 
 // UpdateExisting atomically updates an existing session under lock, returning ErrNotFound
-// if the session was deleted (prevents in-flight turns from resurrecting killed sessions).
+// if the session was deleted.
 func UpdateExisting(name string, fn func(sess *Session)) (*Session, error) {
+	return UpdateGeneration(name, "", fn)
+}
+
+// UpdateGeneration atomically updates an existing session under lock, requiring Generation
+// to match when expectedGen is non-empty (prevents a stale process from mutating a recycled name).
+func UpdateGeneration(name, expectedGen string, fn func(sess *Session)) (*Session, error) {
 	var updated *Session
 	err := Update(func(st *Store) error {
 		sess, ok := st.Sessions[name]
 		if !ok {
 			return fmt.Errorf("%w: %q", ErrNotFound, name)
+		}
+		if expectedGen != "" && sess.Generation != expectedGen {
+			return fmt.Errorf("%w: %q was replaced", ErrGenerationMismatch, name)
 		}
 		fn(sess)
 		cp := *sess
@@ -245,11 +319,30 @@ func UpdateExisting(name string, fn func(sess *Session)) (*Session, error) {
 	return updated, err
 }
 
+// DeleteGeneration removes a session only if its generation matches (when expectedGen != "").
+func DeleteGeneration(name, expectedGen string) error {
+	return Update(func(st *Store) error {
+		sess, ok := st.Sessions[name]
+		if !ok {
+			return nil
+		}
+		if expectedGen != "" && sess.Generation != expectedGen {
+			return fmt.Errorf("%w: %q was replaced", ErrGenerationMismatch, name)
+		}
+		delete(st.Sessions, name)
+		return nil
+	})
+}
+
 // List returns sessions sorted by creation time (newest first).
 func (s *Store) List() []*Session {
 	out := make([]*Session, 0, len(s.Sessions))
 	for _, sess := range s.Sessions {
-		out = append(out, sess)
+		if sess == nil {
+			continue
+		}
+		cp := *sess
+		out = append(out, &cp)
 	}
 	sort.Slice(out, func(i, j int) bool {
 		return out[i].CreatedAt.After(out[j].CreatedAt)
@@ -259,25 +352,42 @@ func (s *Store) List() []*Session {
 
 // Put inserts or updates a session atomically under an exclusive lock.
 func Put(sess *Session) error {
+	if err := ValidateName(sess.Name); err != nil {
+		return err
+	}
+	if sess.Generation == "" {
+		sess.Generation = NewGeneration()
+	}
 	return Update(func(st *Store) error {
-		st.Sessions[sess.Name] = sess
+		cp := *sess
+		st.Sessions[sess.Name] = &cp
 		return nil
 	})
 }
 
 // PutNew atomically verifies the session name is not already taken and inserts it.
 func PutNew(sess *Session) error {
+	if err := ValidateName(sess.Name); err != nil {
+		return err
+	}
+	if sess.Generation == "" {
+		sess.Generation = NewGeneration()
+	}
 	return Update(func(st *Store) error {
 		if _, exists := st.Sessions[sess.Name]; exists {
 			return fmt.Errorf("session %q already exists (use `relay send %s ...` to continue it, or `relay kill %s` first)", sess.Name, sess.Name, sess.Name)
 		}
-		st.Sessions[sess.Name] = sess
+		cp := *sess
+		st.Sessions[sess.Name] = &cp
 		return nil
 	})
 }
 
 // Get retrieves a session by name.
 func Get(name string) (*Session, error) {
+	if err := ValidateName(name); err != nil {
+		return nil, err
+	}
 	st, err := Load()
 	if err != nil {
 		return nil, err

@@ -4,7 +4,9 @@ import (
 	"bufio"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -13,6 +15,8 @@ import (
 
 	"github.com/atakanttl/relay/internal/state"
 )
+
+const maxTranscriptLineBytes = 16 * 1024 * 1024
 
 func newUUIDv4() string {
 	var b [16]byte
@@ -23,13 +27,24 @@ func newUUIDv4() string {
 		b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
 }
 
-func piTranscriptPath(name string) string {
+// piTranscriptPath allocates a unique generation-scoped transcript path for a Pi hc session.
+func piTranscriptPath(name, gen string) (string, error) {
 	dir, err := state.TranscriptsDir()
 	if err != nil {
-		return ""
+		return "", err
 	}
-	_ = os.MkdirAll(dir, 0o700)
-	return filepath.Join(dir, name+".jsonl")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", fmt.Errorf("create transcripts dir %s: %w", dir, err)
+	}
+	filename := name + ".jsonl"
+	if gen != "" {
+		filename = name + "-" + gen + ".jsonl"
+	}
+	p := filepath.Join(dir, filename)
+	if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+		return "", fmt.Errorf("clear stale transcript %s: %w", p, err)
+	}
+	return p, nil
 }
 
 func codexHomeDir() (string, error) {
@@ -54,6 +69,42 @@ func claudeConfigDir() (string, error) {
 	return filepath.Join(home, ".claude"), nil
 }
 
+// scanJSONLLines streams lines from r without stopping on lines > 8 MiB:
+// oversized lines (such as huge base64 tool outputs) are cleanly skipped rather than aborting the scan.
+func scanJSONLLines(r io.Reader, fn func(line string)) error {
+	br := bufio.NewReaderSize(r, 64*1024)
+	for {
+		var buf []byte
+		oversized := false
+		for {
+			frag, isPrefix, err := br.ReadLine()
+			if err != nil {
+				if errors.Is(err, io.EOF) {
+					if !oversized && len(buf) > 0 {
+						fn(strings.TrimSpace(string(buf)))
+					}
+					return nil
+				}
+				return err
+			}
+			if !oversized {
+				if len(buf)+len(frag) > maxTranscriptLineBytes {
+					oversized = true
+					buf = nil
+				} else {
+					buf = append(buf, frag...)
+				}
+			}
+			if !isPrefix {
+				break
+			}
+		}
+		if !oversized && len(buf) > 0 {
+			fn(strings.TrimSpace(string(buf)))
+		}
+	}
+}
+
 // readStructuredReply tries to extract the final assistant reply + usage directly from the
 // CLI's structured JSONL transcript (zero screen scraping, zero 120-line truncation).
 func readStructuredReply(sess *state.Session) (string, turnUsage, bool) {
@@ -73,7 +124,7 @@ func readStructuredReply(sess *state.Session) (string, turnUsage, bool) {
 		}
 	case "codex":
 		if sess.TranscriptPath == "" {
-			if p, sid := findCodexTranscript(sess.CWD, sess.CreatedAt, sess.Name); p != "" {
+			if p, sid := claimCodexTranscript(sess); p != "" {
 				sess.TranscriptPath = p
 				if sid != "" {
 					sess.SessionID = sid
@@ -87,14 +138,42 @@ func readStructuredReply(sess *state.Session) (string, turnUsage, bool) {
 	return "", turnUsage{}, false
 }
 
-func findCodexTranscript(cwd string, createdAt time.Time, selfName string) (string, string) {
-	codexDir, err := codexHomeDir()
-	if err != nil {
-		return "", ""
-	}
-	sessionsRoot := filepath.Join(codexDir, "sessions")
+// claimCodexTranscript atomically claims an unclaimed Codex rollout file matching this session's
+// cwd and spawn time so concurrent Codex sessions in the same directory never share one transcript.
+func claimCodexTranscript(sess *state.Session) (string, string) {
+	var chosenPath, chosenSID string
+	_ = state.Update(func(st *state.Store) error {
+		cur, ok := st.Sessions[sess.Name]
+		if !ok || (sess.Generation != "" && cur.Generation != sess.Generation) {
+			return nil
+		}
+		if cur.TranscriptPath != "" {
+			chosenPath = cur.TranscriptPath
+			chosenSID = cur.SessionID
+			return nil
+		}
+		claimed := map[string]bool{}
+		for _, other := range st.Sessions {
+			if other != nil && other.Name != sess.Name && other.TranscriptPath != "" {
+				claimed[other.TranscriptPath] = true
+			}
+		}
+		p, sid := findCodexTranscriptWithClaims(sess.CWD, sess.CreatedAt, claimed)
+		if p == "" {
+			return nil
+		}
+		cur.TranscriptPath = p
+		if sid != "" {
+			cur.SessionID = sid
+		}
+		chosenPath = p
+		chosenSID = sid
+		return nil
+	})
+	return chosenPath, chosenSID
+}
 
-	// Collect transcript paths already claimed by other active relay sessions.
+func findCodexTranscript(cwd string, createdAt time.Time, selfName string) (string, string) {
 	claimed := map[string]bool{}
 	if st, err := state.Load(); err == nil {
 		for _, s := range st.Sessions {
@@ -103,6 +182,15 @@ func findCodexTranscript(cwd string, createdAt time.Time, selfName string) (stri
 			}
 		}
 	}
+	return findCodexTranscriptWithClaims(cwd, createdAt, claimed)
+}
+
+func findCodexTranscriptWithClaims(cwd string, createdAt time.Time, claimed map[string]bool) (string, string) {
+	codexDir, err := codexHomeDir()
+	if err != nil {
+		return "", ""
+	}
+	sessionsRoot := filepath.Join(codexDir, "sessions")
 
 	wantCWD := normalizePath(cwd)
 	ref := createdAt
@@ -121,9 +209,10 @@ func findCodexTranscript(cwd string, createdAt time.Time, selfName string) (stri
 		created   time.Time
 	}
 	var cands []candidate
-	// Only accept sessions created at or after spawn (2s tolerance for clock/startup skew).
-	// This prevents grabbing an older parent Codex session running in the same cwd.
+	// Require explicit session_meta timestamp within [createdAt-2s, createdAt+90s] and exact cwd match
+	// so we never attach to an older parent Codex session or an unrelated later session.
 	minCreated := ref.Add(-2 * time.Second)
+	maxCreated := ref.Add(90 * time.Second)
 
 	for dir := range dateDirs {
 		matches, err := filepath.Glob(filepath.Join(dir, "rollout-*.jsonl"))
@@ -139,16 +228,12 @@ func findCodexTranscript(cwd string, createdAt time.Time, selfName string) (stri
 				continue
 			}
 			metaCWD, sid, metaCreated := readCodexSessionMeta(p)
-			if wantCWD != "" && metaCWD != "" && normalizePath(metaCWD) != wantCWD {
+			// Require verified metadata (non-empty cwd and timestamp) to avoid misattribution.
+			if wantCWD != "" && (metaCWD == "" || normalizePath(metaCWD) != wantCWD) {
 				continue
 			}
-			// Prefer explicit session_meta creation timestamp; fall back to file mtime only if absent.
-			if !metaCreated.IsZero() {
-				if metaCreated.Before(minCreated) {
-					continue
-				}
-			} else {
-				metaCreated = info.ModTime()
+			if metaCreated.IsZero() || metaCreated.Before(minCreated) || metaCreated.After(maxCreated) {
+				continue
 			}
 			cands = append(cands, candidate{path: p, sessionID: sid, created: metaCreated})
 		}
@@ -156,7 +241,6 @@ func findCodexTranscript(cwd string, createdAt time.Time, selfName string) (stri
 	if len(cands) == 0 {
 		return "", ""
 	}
-	// Pick the earliest session created after spawn (closest match to this spawn, not a later sibling).
 	sort.Slice(cands, func(i, j int) bool {
 		return cands[i].created.Before(cands[j].created)
 	})
@@ -180,12 +264,14 @@ func readCodexSessionMeta(path string) (cwd, sessionID string, created time.Time
 	}
 	defer func() { _ = f.Close() }()
 
-	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
-	for i := 0; i < 5 && scanner.Scan(); i++ {
-		line := strings.TrimSpace(scanner.Text())
+	linesRead := 0
+	_ = scanJSONLLines(f, func(line string) {
+		if linesRead >= 5 || cwd != "" {
+			return
+		}
+		linesRead++
 		if !strings.HasPrefix(line, "{") {
-			continue
+			return
 		}
 		var entry struct {
 			Timestamp string `json:"timestamp"`
@@ -198,7 +284,7 @@ func readCodexSessionMeta(path string) (cwd, sessionID string, created time.Time
 			} `json:"payload"`
 		}
 		if err := json.Unmarshal([]byte(line), &entry); err != nil {
-			continue
+			return
 		}
 		if entry.Type == "session_meta" {
 			sid := entry.Payload.SessionID
@@ -214,10 +300,11 @@ func readCodexSessionMeta(path string) (cwd, sessionID string, created time.Time
 					created = parsed
 				}
 			}
-			return entry.Payload.CWD, sid, created
+			cwd = entry.Payload.CWD
+			sessionID = sid
 		}
-	}
-	return "", "", time.Time{}
+	})
+	return cwd, sessionID, created
 }
 
 func parseCodexTranscriptFile(path string) (string, turnUsage, bool) {
@@ -229,21 +316,20 @@ func parseCodexTranscriptFile(path string) (string, turnUsage, bool) {
 
 	var lastMsg string
 	var fallbackMsg string
+	var turnCompleted bool
+	var sawTurnStart bool
 	var totalUsage turnUsage
 
-	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 0, 64*1024), 8*1024*1024)
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
+	scanErr := scanJSONLLines(f, func(line string) {
 		if !strings.HasPrefix(line, "{") {
-			continue
+			return
 		}
 		var entry struct {
 			Type    string          `json:"type"`
 			Payload json.RawMessage `json:"payload"`
 		}
 		if err := json.Unmarshal([]byte(line), &entry); err != nil {
-			continue
+			return
 		}
 
 		switch entry.Type {
@@ -259,15 +345,16 @@ func parseCodexTranscriptFile(path string) (string, turnUsage, bool) {
 				} `json:"info"`
 			}
 			if err := json.Unmarshal(entry.Payload, &ev); err != nil {
-				continue
+				return
 			}
 			switch ev.Type {
 			case "task_started", "user_message":
-				// New turn began — reset previous turn's answer so an interrupted or unflushed
-				// turn never returns a stale reply from an earlier turn.
+				sawTurnStart = true
+				turnCompleted = false
 				lastMsg = ""
 				fallbackMsg = ""
 			case "task_complete":
+				turnCompleted = true
 				if msg := strings.TrimSpace(ev.LastAgentMessage); msg != "" {
 					lastMsg = msg
 				}
@@ -287,12 +374,14 @@ func parseCodexTranscriptFile(path string) (string, turnUsage, bool) {
 				} `json:"content"`
 			}
 			if err := json.Unmarshal(entry.Payload, &item); err != nil {
-				continue
+				return
 			}
 			if item.Type == "message" && item.Role == "user" {
+				sawTurnStart = true
+				turnCompleted = false
 				lastMsg = ""
 				fallbackMsg = ""
-				continue
+				return
 			}
 			if item.Type == "message" && item.Role == "assistant" {
 				var parts []string
@@ -308,8 +397,15 @@ func parseCodexTranscriptFile(path string) (string, turnUsage, bool) {
 				}
 			}
 		}
+	})
+	if scanErr != nil {
+		return "", totalUsage, false
 	}
 
+	// If a turn started and has NOT emitted task_complete yet, do not mistake progress text for a final answer.
+	if sawTurnStart && !turnCompleted {
+		return "", totalUsage, false
+	}
 	reply := lastMsg
 	if reply == "" {
 		reply = fallbackMsg
@@ -340,12 +436,9 @@ func parsePiTranscriptFile(path string) (string, turnUsage, bool) {
 	defer func() { _ = f.Close() }()
 
 	type piMsg struct {
-		Role    string `json:"role"`
-		Content []struct {
-			Type string `json:"type"`
-			Text string `json:"text"`
-		} `json:"content"`
-		Usage *struct {
+		Role    string          `json:"role"`
+		Content json.RawMessage `json:"content"`
+		Usage   *struct {
 			Input  int `json:"input"`
 			Output int `json:"output"`
 			Cost   *struct {
@@ -360,19 +453,17 @@ func parsePiTranscriptFile(path string) (string, turnUsage, bool) {
 
 	var totalUsage turnUsage
 	var turnTexts []string
-	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 0, 64*1024), 8*1024*1024)
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
+	scanErr := scanJSONLLines(f, func(line string) {
 		if !strings.HasPrefix(line, "{") {
-			continue
+			return
 		}
 		var entry piLine
 		if err := json.Unmarshal([]byte(line), &entry); err != nil || entry.Type != "message" || entry.Message == nil {
-			continue
+			return
 		}
 		switch entry.Message.Role {
 		case "user":
+			// Handle both string and block-array user content.
 			turnTexts = nil
 		case "assistant":
 			if u := entry.Message.Usage; u != nil {
@@ -382,119 +473,18 @@ func parsePiTranscriptFile(path string) (string, turnUsage, bool) {
 					totalUsage.CostUSD += u.Cost.Total
 				}
 			}
-			var parts []string
-			for _, block := range entry.Message.Content {
-				if block.Type == "text" {
-					if txt := strings.TrimSpace(block.Text); txt != "" {
-						parts = append(parts, txt)
-					}
-				}
-			}
-			if len(parts) > 0 {
-				turnTexts = append(turnTexts, strings.Join(parts, "\n\n"))
-			}
-		}
-	}
-
-	if len(turnTexts) == 0 {
-		return "", totalUsage, false
-	}
-	return turnTexts[len(turnTexts)-1], totalUsage, true
-}
-
-func parseClaudeTranscriptFile(path string) (string, turnUsage, bool) {
-	f, err := os.Open(path)
-	if err != nil {
-		return "", turnUsage{}, false
-	}
-	defer func() { _ = f.Close() }()
-
-	type claudeLine struct {
-		Type    string `json:"type"`
-		Message *struct {
-			ID      string          `json:"id"`
-			Role    string          `json:"role"`
-			Content json.RawMessage `json:"content"`
-			Usage   *struct {
-				InputTokens  int `json:"input_tokens"`
-				OutputTokens int `json:"output_tokens"`
-			} `json:"usage"`
-		} `json:"message"`
-	}
-
-	// Deduplicate assistant usage by message.id (Claude Code writes multiple JSONL lines
-	// per assistant message, each repeating the same message.id and usage).
-	usageByMsgID := map[string]turnUsage{}
-	var anonUsage turnUsage
-	var turnTexts []string
-
-	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 0, 64*1024), 8*1024*1024)
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if !strings.HasPrefix(line, "{") {
-			continue
-		}
-		var entry claudeLine
-		if err := json.Unmarshal([]byte(line), &entry); err != nil || entry.Message == nil {
-			continue
-		}
-		if entry.Type == "user" || entry.Message.Role == "user" {
-			if isClaudeTextUserMessage(entry.Message.Content) {
-				turnTexts = nil
-			}
-			continue
-		}
-		if entry.Type == "assistant" || entry.Message.Role == "assistant" {
-			if u := entry.Message.Usage; u != nil {
-				tu := turnUsage{InputTokens: u.InputTokens, OutputTokens: u.OutputTokens}
-				if entry.Message.ID != "" {
-					usageByMsgID[entry.Message.ID] = tu
-				} else {
-					anonUsage.InputTokens += tu.InputTokens
-					anonUsage.OutputTokens += tu.OutputTokens
-				}
-			}
-			if txt := extractClaudeContentText(entry.Message.Content); txt != "" {
+			if txt := extractTextBlocks(entry.Message.Content); txt != "" {
 				turnTexts = append(turnTexts, txt)
 			}
 		}
-	}
-
-	totalUsage := anonUsage
-	for _, u := range usageByMsgID {
-		totalUsage.InputTokens += u.InputTokens
-		totalUsage.OutputTokens += u.OutputTokens
-	}
-
-	if len(turnTexts) == 0 {
+	})
+	if scanErr != nil || len(turnTexts) == 0 {
 		return "", totalUsage, false
 	}
 	return turnTexts[len(turnTexts)-1], totalUsage, true
 }
 
-func isClaudeTextUserMessage(raw json.RawMessage) bool {
-	if len(raw) == 0 {
-		return false
-	}
-	var s string
-	if err := json.Unmarshal(raw, &s); err == nil {
-		return strings.TrimSpace(s) != ""
-	}
-	var blocks []struct {
-		Type string `json:"type"`
-	}
-	if err := json.Unmarshal(raw, &blocks); err == nil {
-		for _, b := range blocks {
-			if b.Type == "text" {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func extractClaudeContentText(raw json.RawMessage) string {
+func extractTextBlocks(raw json.RawMessage) string {
 	if len(raw) == 0 {
 		return ""
 	}
@@ -518,4 +508,105 @@ func extractClaudeContentText(raw json.RawMessage) string {
 		return strings.Join(parts, "\n\n")
 	}
 	return ""
+}
+
+func parseClaudeTranscriptFile(path string) (string, turnUsage, bool) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", turnUsage{}, false
+	}
+	defer func() { _ = f.Close() }()
+
+	type claudeLine struct {
+		Type    string `json:"type"`
+		Message *struct {
+			ID      string          `json:"id"`
+			Role    string          `json:"role"`
+			Content json.RawMessage `json:"content"`
+			Usage   *struct {
+				InputTokens  int `json:"input_tokens"`
+				OutputTokens int `json:"output_tokens"`
+			} `json:"usage"`
+		} `json:"message"`
+	}
+
+	usageByMsgID := map[string]turnUsage{}
+	var anonUsage turnUsage
+	// Group text fragments belonging to the same assistant message.id so multi-chunk messages aren't truncated.
+	type msgGroup struct {
+		id    string
+		parts []string
+	}
+	var turnGroups []msgGroup
+
+	scanErr := scanJSONLLines(f, func(line string) {
+		if !strings.HasPrefix(line, "{") {
+			return
+		}
+		var entry claudeLine
+		if err := json.Unmarshal([]byte(line), &entry); err != nil || entry.Message == nil {
+			return
+		}
+		if entry.Type == "user" || entry.Message.Role == "user" {
+			if isClaudeTextUserMessage(entry.Message.Content) {
+				turnGroups = nil
+			}
+			return
+		}
+		if entry.Type == "assistant" || entry.Message.Role == "assistant" {
+			if u := entry.Message.Usage; u != nil {
+				tu := turnUsage{InputTokens: u.InputTokens, OutputTokens: u.OutputTokens}
+				if entry.Message.ID != "" {
+					usageByMsgID[entry.Message.ID] = tu
+				} else {
+					anonUsage.InputTokens += tu.InputTokens
+					anonUsage.OutputTokens += tu.OutputTokens
+				}
+			}
+			if txt := extractTextBlocks(entry.Message.Content); txt != "" {
+				id := entry.Message.ID
+				if id != "" && len(turnGroups) > 0 && turnGroups[len(turnGroups)-1].id == id {
+					turnGroups[len(turnGroups)-1].parts = append(turnGroups[len(turnGroups)-1].parts, txt)
+				} else {
+					turnGroups = append(turnGroups, msgGroup{id: id, parts: []string{txt}})
+				}
+			}
+		}
+	})
+	if scanErr != nil {
+		return "", turnUsage{}, false
+	}
+
+	totalUsage := anonUsage
+	for _, u := range usageByMsgID {
+		totalUsage.InputTokens += u.InputTokens
+		totalUsage.OutputTokens += u.OutputTokens
+	}
+
+	if len(turnGroups) == 0 {
+		return "", totalUsage, false
+	}
+	last := turnGroups[len(turnGroups)-1]
+	return strings.Join(last.parts, "\n\n"), totalUsage, true
+}
+
+func isClaudeTextUserMessage(raw json.RawMessage) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err == nil {
+		return strings.TrimSpace(s) != ""
+	}
+	var blocks []struct {
+		Type string `json:"type"`
+	}
+	if err := json.Unmarshal(raw, &blocks); err == nil {
+		for _, b := range blocks {
+			if b.Type == "text" {
+				return true
+			}
+		}
+	}
+	return false
 }

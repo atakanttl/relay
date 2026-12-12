@@ -79,3 +79,23 @@ func TestBuildHeadlessAttachArgs(t *testing.T) {
 		t.Fatalf("expected error when SessionID is empty")
 	}
 }
+
+func TestDetachScannerSplitReads(t *testing.T) {
+	seq := []byte("hello\x1b[113;5uworld")
+	for split := 1; split < len(seq); split++ {
+		var sc detachScanner
+		fwd1, det1 := sc.Feed(seq[:split])
+		var fwd2 []byte
+		var det2 bool
+		if !det1 {
+			fwd2, det2 = sc.Feed(seq[split:])
+		}
+		if !det1 && !det2 {
+			t.Fatalf("split=%d: failed to detect split Kitty Ctrl+Q sequence", split)
+		}
+		got := string(append(fwd1, fwd2...))
+		if got != "hello" {
+			t.Fatalf("split=%d: forwarded %q, want %q", split, got, "hello")
+		}
+	}
+}

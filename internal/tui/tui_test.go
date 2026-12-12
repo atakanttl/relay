@@ -110,3 +110,44 @@ func TestHandleSessionsKeyAttachGuards(t *testing.T) {
 		t.Fatal("expected non-nil exec cmd when attaching to resumable headless session")
 	}
 }
+
+func TestTUIInputBracketedPasteAndKillAllReset(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", home)
+	t.Setenv("XDG_STATE_HOME", home)
+
+	// 1. Bracketed paste must NOT wrap pasted alias in "[" and "]".
+	m := Model{
+		cfg:       config.DefaultConfig(),
+		brands:    config.DefaultConfig().OrderedBrands(),
+		activeTab: tabModels,
+		inputMode: inputAddAlias,
+	}
+	next, _ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("review=myid"), Paste: true})
+	nm := next.(Model)
+	if nm.inputBuf != "review=myid" {
+		t.Fatalf("paste corrupted inputBuf: got %q, want %q", nm.inputBuf, "review=myid")
+	}
+	next2, _ := nm.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	nm2 := next2.(Model)
+	if got := nm2.cfg.Brands[nm2.currentBrandKey()].Aliases["review"]; got != "myid" {
+		t.Fatalf("saved alias = %q, want %q", got, "myid")
+	}
+
+	// 2. Kill-all confirmation MUST cancel when switching tabs (2 K 1 2 K must NOT kill on second K).
+	sm := Model{
+		cfg:       config.DefaultConfig(),
+		brands:    config.DefaultConfig().OrderedBrands(),
+		activeTab: tabSessions,
+		sessions:  []*state.Session{{Name: "keep-me", Backend: "headless", Status: "alive"}},
+	}
+	s1, _ := sm.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'K'}})
+	if !s1.(Model).confirmKillAll {
+		t.Fatalf("expected confirmKillAll=true after first K")
+	}
+	s2, _ := s1.(Model).Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'1'}})
+	if s2.(Model).confirmKillAll {
+		t.Fatalf("expected confirmKillAll to reset on tab switch")
+	}
+}

@@ -1,6 +1,8 @@
 package backend
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -20,6 +22,14 @@ type hcRunResponse struct {
 	State   string `json:"state"`
 }
 
+type hcWaitResponse struct {
+	Ended    *bool   `json:"ended"`
+	Reason   string  `json:"reason"`
+	Status   string  `json:"status"`
+	ExitCode *int    `json:"exit_code"`
+	Terminal string  `json:"terminal"`
+}
+
 // preTrustPath runs an optional `trust-path` helper ONLY when explicitly opted in via RELAY_TRUST_PATH=1.
 func preTrustPath(cwd string) {
 	if os.Getenv("RELAY_TRUST_PATH") != "1" {
@@ -28,7 +38,9 @@ func preTrustPath(cwd string) {
 	if _, err := exec.LookPath("trust-path"); err != nil {
 		return
 	}
-	_ = exec.Command("trust-path", cwd).Run()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_ = exec.CommandContext(ctx, "trust-path", cwd).Run()
 }
 
 func applyCapturedMeta(dst, src *state.Session) {
@@ -51,10 +63,10 @@ const defaultHCReadLines = 500
 
 func buildHCCommand(brandCfg config.BrandConfig, opts SpawnOpts, transcriptPath, claudeSessionID string) []string {
 	bin := brandCfg.Command
-	depthEnv := fmt.Sprintf("RELAY_DEPTH=%d", opts.nextDepth)
+	envPrefix := append([]string{"env"}, relayDepthEnvArgs(opts.nextDepth)...)
 	switch opts.Brand {
 	case "pi":
-		argv := []string{"env", depthEnv, bin, "--model", opts.Model}
+		argv := append(envPrefix, bin, "--model", opts.Model)
 		if transcriptPath != "" {
 			argv = append(argv, "--session", transcriptPath)
 		}
@@ -64,7 +76,7 @@ func buildHCCommand(brandCfg config.BrandConfig, opts SpawnOpts, transcriptPath,
 		return argv
 
 	case "codex":
-		argv := []string{"env", depthEnv, bin, "--no-daemon", "-m", opts.Model}
+		argv := append(envPrefix, bin, "--no-daemon", "-m", opts.Model)
 		if opts.Effort != "" {
 			argv = append(argv, "-c", fmt.Sprintf("model_reasoning_effort=%q", opts.Effort))
 		}
@@ -72,7 +84,7 @@ func buildHCCommand(brandCfg config.BrandConfig, opts SpawnOpts, transcriptPath,
 		return argv
 
 	case "claude":
-		argv := []string{"env", depthEnv, bin, "--model", opts.Model, "--permission-mode", "acceptEdits"}
+		argv := append(envPrefix, bin, "--model", opts.Model, "--permission-mode", "acceptEdits")
 		if claudeSessionID != "" {
 			argv = append(argv, "--session-id", claudeSessionID)
 		}
@@ -82,34 +94,30 @@ func buildHCCommand(brandCfg config.BrandConfig, opts SpawnOpts, transcriptPath,
 		return argv
 
 	case "agy":
-		argv := []string{"env", depthEnv, bin, "--mode", "accept-edits", "--model", opts.Model}
+		argv := append(envPrefix, bin, "--mode", "accept-edits", "--model", opts.Model)
 		if opts.Effort != "" {
 			argv = append(argv, "--effort", opts.Effort)
 		}
 		return argv
 
 	case "opencode":
-		// OpenCode uses OPENCODE_CONFIG_CONTENT for model selection in interactive mode.
 		modelSpec := opts.Model
 		if opts.Effort != "" && !strings.Contains(modelSpec, "#") {
 			modelSpec = modelSpec + "#" + opts.Effort
 		}
 		cfgJSON, _ := json.Marshal(map[string]string{"model": modelSpec})
-		return []string{
-			"env",
-			depthEnv,
-			"OPENCODE_CONFIG_CONTENT=" + string(cfgJSON),
-			bin,
-			"--standalone",
-			"--auto",
+		argv := append(envPrefix, "OPENCODE_CONFIG_CONTENT="+string(cfgJSON), bin, "--standalone")
+		if os.Getenv("RELAY_OPENCODE_AUTO") != "0" {
+			argv = append(argv, "--auto")
 		}
+		return argv
 
 	default:
-		return []string{"env", depthEnv, bin}
+		return append(envPrefix, bin)
 	}
 }
 
-// captureHCReply prefers structured JSONL transcripts (pi, claude) for full untruncated replies
+// captureHCReply prefers structured JSONL transcripts (pi, claude, codex) for full untruncated replies
 // and exact usage stats, falling back to cleaned 500-line terminal screen extraction.
 func captureHCReply(sess *state.Session) (string, error) {
 	if reply, u, ok := readStructuredReply(sess); ok && strings.TrimSpace(reply) != "" {
@@ -131,18 +139,18 @@ func captureHCReply(sess *state.Session) (string, error) {
 	return reply, nil
 }
 
-func spawnHC(brandCfg config.BrandConfig, opts SpawnOpts) (*TurnResult, error) {
+func spawnHC(brandCfg config.BrandConfig, opts SpawnOpts) (res *TurnResult, launched bool, err error) {
 	start := time.Now()
 	preTrustPath(opts.CWD)
 
 	var transcriptPath string
 	var claudeSessionID string
 	if opts.Brand == "pi" {
-		transcriptPath = piTranscriptPath(opts.Name)
-		// Ensure we never silently resume a leftover transcript from a previous session.
-		if transcriptPath != "" {
-			_ = os.Remove(transcriptPath)
+		tp, tpErr := piTranscriptPath(opts.Name, opts.generation)
+		if tpErr != nil {
+			return nil, false, tpErr
 		}
+		transcriptPath = tp
 	} else if opts.Brand == "claude" {
 		claudeSessionID = newUUIDv4()
 	}
@@ -153,110 +161,171 @@ func spawnHC(brandCfg config.BrandConfig, opts SpawnOpts) (*TurnResult, error) {
 		"run", "--bg", "--json",
 		"--name", opts.Name,
 		"--cwd", opts.CWD,
+		"--label", "relay_gen=" + opts.generation,
 		"--",
 	}
 	hcArgs = append(hcArgs, cmdArgv...)
 
-	out, err := exec.Command("hc", hcArgs...).CombinedOutput()
-	if err != nil {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "hc", hcArgs...)
+	cmd.Env = cleanGitEnv(os.Environ())
+	var stdoutBuf, stderrBuf bytes.Buffer
+	cmd.Stdout = &stdoutBuf
+	cmd.Stderr = &stderrBuf
+
+	if runErr := cmd.Run(); runErr != nil {
 		if transcriptPath != "" {
 			_ = os.Remove(transcriptPath)
 		}
-		return nil, fmt.Errorf("hc run failed: %w\n%s", err, strings.TrimSpace(string(out)))
+		detail := strings.TrimSpace(stderrBuf.String())
+		if detail == "" {
+			detail = strings.TrimSpace(stdoutBuf.String())
+		}
+		return nil, false, fmt.Errorf("hc run failed: %w\n%s", runErr, detail)
 	}
 
 	var resp hcRunResponse
-	_ = json.Unmarshal(out, &resp)
-	termID := resp.Address
-	if termID == "" {
-		termID = opts.Name
+	if jerr := json.Unmarshal(bytes.TrimSpace(stdoutBuf.Bytes()), &resp); jerr != nil || strings.TrimSpace(resp.Address) == "" {
+		if transcriptPath != "" {
+			_ = os.Remove(transcriptPath)
+		}
+		return nil, false, fmt.Errorf("hc run returned invalid JSON (missing terminal address): %s", strings.TrimSpace(stdoutBuf.String()))
 	}
+	termID := strings.TrimSpace(resp.Address)
 
-	sess, err := state.UpdateExisting(opts.Name, func(s *state.Session) {
+	// Child terminal is now live! From here on, never force-delete its worktree on error.
+	sess, uerr := state.UpdateGeneration(opts.Name, opts.generation, func(s *state.Session) {
 		s.TerminalID = termID
 		s.ParentTerminalID = parentID
 		s.SessionID = claudeSessionID
 		s.TranscriptPath = transcriptPath
 		s.Status = "alive"
+		s.Activity = "starting"
 	})
-	if err != nil {
+	if uerr != nil {
 		_ = killHC(termID)
 		if transcriptPath != "" {
 			_ = os.Remove(transcriptPath)
 		}
-		return nil, err
+		return nil, true, uerr
 	}
 
-	// Wait for the interactive CLI to finish booting to idle (or trust prompt).
-	waitForStartupReady(termID, opts.Brand)
+	// Wait for the interactive CLI to finish booting to idle (or detect trust prompt).
+	if readyErr := waitForStartupReady(termID, opts.Brand); readyErr != nil {
+		_, _ = state.UpdateGeneration(opts.Name, opts.generation, func(s *state.Session) {
+			s.Activity = "idle"
+		})
+		return &TurnResult{Session: sess, Running: true}, true, fmt.Errorf("session %s (%s) startup blocked: %w", opts.Name, termID, readyErr)
+	}
 
+	// Deliver initial prompt (only increment Turns once accepted by hc send).
 	if opts.BG {
-		if err := hcSendText(termID, opts.Prompt, false, 0); err != nil {
-			return &TurnResult{Session: sess, Running: true}, err
+		if sendErr := hcSendText(termID, opts.Prompt, false, 0); sendErr != nil {
+			return &TurnResult{Session: sess, Running: true}, true, sendErr
 		}
-		return &TurnResult{Session: sess, Running: true}, nil
+		updated, _ := state.UpdateGeneration(opts.Name, opts.generation, func(s *state.Session) {
+			s.Turns = 1
+			s.Activity = "busy"
+			s.TurnStartedAt = start
+			s.LastPrompt = opts.Prompt
+		})
+		if updated != nil {
+			sess = updated
+		}
+		return &TurnResult{Session: sess, Running: true}, true, nil
 	}
 
-	// Send the initial prompt and wait specifically for the turn this send starts.
-	if err := hcSendText(termID, opts.Prompt, true, opts.Timeout); err != nil {
-		return &TurnResult{Session: sess, Running: true}, err
+	_, _ = state.UpdateGeneration(opts.Name, opts.generation, func(s *state.Session) {
+		s.Activity = "busy"
+		s.TurnStartedAt = start
+	})
+
+	if sendErr := hcSendText(termID, opts.Prompt, true, opts.Timeout); sendErr != nil {
+		_, _ = state.UpdateGeneration(opts.Name, opts.generation, func(s *state.Session) {
+			s.Activity = "idle"
+		})
+		return &TurnResult{Session: sess, Running: true}, true, fmt.Errorf("session %s (%s) still running: %w", opts.Name, termID, sendErr)
 	}
 
-	reply, err := captureHCReply(sess)
-	if err != nil {
-		return &TurnResult{Session: sess, Running: true}, err
+	reply, capErr := captureHCReply(sess)
+	if capErr != nil {
+		return &TurnResult{Session: sess, Running: true}, true, capErr
 	}
 	dur := time.Since(start).Milliseconds()
-	updated, uerr := state.UpdateExisting(opts.Name, func(s *state.Session) {
+	updated, saveErr := state.UpdateGeneration(opts.Name, opts.generation, func(s *state.Session) {
+		s.Turns = 1
 		s.LastOutput = reply
 		s.LastTurnAt = time.Now()
+		s.TurnStartedAt = time.Time{}
 		s.LastDurationMs = dur
 		s.TotalDurationMs += dur
+		s.Activity = "idle"
 		applyCapturedMeta(s, sess)
 	})
-	if uerr != nil {
-		return &TurnResult{Session: sess, Output: reply}, uerr
+	if saveErr != nil {
+		return &TurnResult{Session: sess, Output: reply, Running: true}, true, saveErr
 	}
 
 	return &TurnResult{
 		Session: updated,
 		Output:  reply,
-	}, nil
+	}, true, nil
 }
 
 func sendHC(sess *state.Session, opts SendOpts) (*TurnResult, error) {
 	start := time.Now()
-	sess, err := state.UpdateExisting(sess.Name, func(s *state.Session) {
-		s.Turns++
-		s.LastTurnAt = time.Now()
-		s.LastPrompt = opts.Prompt
-		s.Status = "alive"
-	})
-	if err != nil {
-		return nil, err
-	}
+	gen := sess.Generation
 
 	if opts.BG {
 		if err := hcSendText(sess.TerminalID, opts.Prompt, false, 0); err != nil {
 			return nil, err
 		}
-		return &TurnResult{Session: sess, Running: true}, nil
+		updated, uerr := state.UpdateGeneration(sess.Name, gen, func(s *state.Session) {
+			s.Turns++
+			s.Activity = "busy"
+			s.TurnStartedAt = start
+			s.LastPrompt = opts.Prompt
+			s.Status = "alive"
+		})
+		if uerr != nil {
+			return &TurnResult{Session: sess, Running: true}, uerr
+		}
+		return &TurnResult{Session: updated, Running: true}, nil
+	}
+
+	// Mark busy before blocking on wait, without mutating Turns/LastPrompt until send succeeds.
+	if _, err := state.UpdateGeneration(sess.Name, gen, func(s *state.Session) {
+		s.Activity = "busy"
+		s.TurnStartedAt = start
+	}); err != nil {
+		return nil, err
 	}
 
 	if err := hcSendText(sess.TerminalID, opts.Prompt, true, opts.Timeout); err != nil {
+		_, _ = state.UpdateGeneration(sess.Name, gen, func(s *state.Session) {
+			s.Activity = "idle"
+		})
 		return &TurnResult{Session: sess, Running: true}, err
 	}
 
+	// Refresh prompt on local copy before capturing fallback screen reply.
+	sess.LastPrompt = opts.Prompt
 	reply, err := captureHCReply(sess)
 	if err != nil {
 		return &TurnResult{Session: sess}, err
 	}
 	dur := time.Since(start).Milliseconds()
-	updated, uerr := state.UpdateExisting(sess.Name, func(s *state.Session) {
+	updated, uerr := state.UpdateGeneration(sess.Name, gen, func(s *state.Session) {
+		s.Turns++
+		s.LastPrompt = opts.Prompt
 		s.LastOutput = reply
 		s.LastTurnAt = time.Now()
+		s.TurnStartedAt = time.Time{}
 		s.LastDurationMs = dur
 		s.TotalDurationMs += dur
+		s.Status = "alive"
+		s.Activity = "idle"
 		applyCapturedMeta(s, sess)
 	})
 	if uerr != nil {
@@ -269,25 +338,64 @@ func sendHC(sess *state.Session, opts SendOpts) (*TurnResult, error) {
 	}, nil
 }
 
-// waitForStartupReady waits until an interactive agent has finished booting and accepted any trust prompt.
-func waitForStartupReady(termID, brand string) {
+// waitForStartupReady waits until an interactive agent has finished booting within a single deadline.
+// Trust prompts are only auto-accepted when RELAY_AUTO_TRUST=1; otherwise returns a clear error.
+func waitForStartupReady(termID, brand string) error {
 	deadline := time.Now().Add(20 * time.Second)
 	for time.Now().Before(deadline) {
-		_ = waitHC(termID, 15)
-		if handleTrustPromptIfPresent(termID, brand) {
+		remaining := int(time.Until(deadline).Seconds())
+		if remaining < 1 {
+			remaining = 1
+		}
+		if remaining > 10 {
+			remaining = 10
+		}
+		_ = waitHCAllowIdle(termID, remaining)
+		hasTrust, accepted := inspectTrustPrompt(termID, brand)
+		if hasTrust {
+			if !accepted {
+				return fmt.Errorf("agent is waiting on a workspace trust prompt; run `relay attach` to approve or set RELAY_AUTO_TRUST=1")
+			}
 			time.Sleep(300 * time.Millisecond)
 			continue
 		}
 		screen, err := readHC(termID, 40)
 		if err == nil && strings.TrimSpace(screen) != "" {
-			return
+			return nil
 		}
 		time.Sleep(250 * time.Millisecond)
 	}
+	return fmt.Errorf("timed out waiting for %s to start", brand)
+}
+
+func validateHCWaitJSON(raw []byte) error {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return nil
+	}
+	var resp hcWaitResponse
+	if err := json.Unmarshal(trimmed, &resp); err != nil {
+		return nil
+	}
+	reason := strings.ToLower(strings.TrimSpace(resp.Reason))
+	status := strings.ToLower(strings.TrimSpace(resp.Status))
+	if reason == "timeout" || (resp.Ended != nil && !*resp.Ended) {
+		return fmt.Errorf("turn did not finish (reason=%q, status=%q); still running — inspect with `relay read` or `relay wait`", resp.Reason, resp.Status)
+	}
+	if status == "blocked" {
+		return fmt.Errorf("agent is blocked on a prompt/approval (attach with `relay attach` or inspect with `relay read`)")
+	}
+	if reason == "error" || status == "error" {
+		return fmt.Errorf("agent reported an error status")
+	}
+	if reason == "exit" && resp.ExitCode != nil && *resp.ExitCode != 0 {
+		return fmt.Errorf("agent exited with code %d", *resp.ExitCode)
+	}
+	return nil
 }
 
 func hcSendText(termID, text string, wait bool, timeout int) error {
-	args := []string{"send"}
+	args := []string{"send", "--json"}
 	if wait {
 		args = append(args, "--wait")
 		if timeout > 0 {
@@ -295,27 +403,77 @@ func hcSendText(termID, text string, wait bool, timeout int) error {
 		}
 	}
 	args = append(args, "--", termID, text)
-	out, err := exec.Command("hc", args...).CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("hc send failed: %w\n%s", err, strings.TrimSpace(string(out)))
+
+	var ctx context.Context
+	var cancel context.CancelFunc
+	if wait && timeout > 0 {
+		ctx, cancel = context.WithTimeout(context.Background(), time.Duration(timeout+15)*time.Second)
+	} else {
+		ctx, cancel = context.WithTimeout(context.Background(), 30*time.Second)
+	}
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, "hc", args...)
+	var stdoutBuf, stderrBuf bytes.Buffer
+	cmd.Stdout = &stdoutBuf
+	cmd.Stderr = &stderrBuf
+	if err := cmd.Run(); err != nil {
+		detail := strings.TrimSpace(stderrBuf.String())
+		if detail == "" {
+			detail = strings.TrimSpace(stdoutBuf.String())
+		}
+		return fmt.Errorf("hc send failed: %w\n%s", err, detail)
+	}
+	if wait {
+		if err := validateHCWaitJSON(stdoutBuf.Bytes()); err != nil {
+			return err
+		}
 	}
 	return nil
 }
 
-func waitHC(termID string, timeout int) error {
-	args := []string{"wait", termID}
+func waitHCAllowIdle(termID string, timeout int) error {
+	args := []string{"wait", "--json", termID}
 	if timeout > 0 {
 		args = append(args, "--timeout", strconv.Itoa(timeout))
 	}
-	out, err := exec.Command("hc", args...).CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("hc wait failed: %w\n%s", err, strings.TrimSpace(string(out)))
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeout+10)*time.Second)
+	defer cancel()
+	return exec.CommandContext(ctx, "hc", args...).Run()
+}
+
+func waitHC(termID string, timeout int) error {
+	args := []string{"wait", "--json", termID}
+	if timeout > 0 {
+		args = append(args, "--timeout", strconv.Itoa(timeout))
 	}
-	return nil
+	var ctx context.Context
+	var cancel context.CancelFunc
+	if timeout > 0 {
+		ctx, cancel = context.WithTimeout(context.Background(), time.Duration(timeout+15)*time.Second)
+	} else {
+		ctx, cancel = context.WithTimeout(context.Background(), 5*time.Minute)
+	}
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, "hc", args...)
+	var stdoutBuf, stderrBuf bytes.Buffer
+	cmd.Stdout = &stdoutBuf
+	cmd.Stderr = &stderrBuf
+	if err := cmd.Run(); err != nil {
+		detail := strings.TrimSpace(stderrBuf.String())
+		if detail == "" {
+			detail = strings.TrimSpace(stdoutBuf.String())
+		}
+		return fmt.Errorf("hc wait failed: %w\n%s", err, detail)
+	}
+	return validateHCWaitJSON(stdoutBuf.Bytes())
 }
 
 func readHC(termID string, lines int) (string, error) {
-	out, err := exec.Command("hc", "read", "--lines", strconv.Itoa(lines), termID).CombinedOutput()
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "hc", "read", "--lines", strconv.Itoa(lines), termID).CombinedOutput()
 	if err != nil {
 		return "", fmt.Errorf("hc read failed: %w\n%s", err, strings.TrimSpace(string(out)))
 	}
@@ -323,54 +481,58 @@ func readHC(termID string, lines int) (string, error) {
 }
 
 func killHC(termID string) error {
-	out, err := exec.Command("hc", "kill", termID).CombinedOutput()
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "hc", "kill", termID).CombinedOutput()
 	if err != nil {
 		msg := strings.ToLower(string(out))
-		// Treat already-exited / not-found terminals as cleaned up.
-		if strings.Contains(msg, "not found") || strings.Contains(msg, "finished") || strings.Contains(msg, "already") {
-			_ = exec.Command("hc", "rm", termID).Run()
+		// Match only documented not-found / finished states (not arbitrary substrings like "already").
+		if strings.Contains(msg, "not found") || strings.Contains(msg, "already finished") || strings.Contains(msg, "no such terminal") {
+			_ = exec.CommandContext(ctx, "hc", "rm", termID).Run()
 			return nil
 		}
 		return fmt.Errorf("hc kill failed: %w\n%s", err, strings.TrimSpace(string(out)))
 	}
-	_ = exec.Command("hc", "rm", termID).Run()
+	_ = exec.CommandContext(ctx, "hc", "rm", termID).Run()
 	return nil
 }
 
-// handleTrustPromptIfPresent detects and accepts workspace trust prompts in interactive CLIs.
-func handleTrustPromptIfPresent(termID, brand string) bool {
+// inspectTrustPrompt checks for a workspace trust dialog. It only sends keys when RELAY_AUTO_TRUST=1.
+func inspectTrustPrompt(termID, brand string) (detected bool, accepted bool) {
 	screen, err := readHC(termID, 40)
 	if err != nil {
-		return false
+		return false, false
 	}
 	low := strings.ToLower(screen)
 	if !strings.Contains(low, "trust this folder") && !strings.Contains(low, "trust and continue") && !strings.Contains(low, "do you trust") {
-		return false
+		return false, false
 	}
+	if os.Getenv("RELAY_AUTO_TRUST") != "1" {
+		return true, false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
 	switch brand {
 	case "claude":
-		// Claude Code often has "Yes, I trust this folder" as option 1 or 2; check text.
 		if strings.Contains(low, "1. yes") {
-			_ = exec.Command("hc", "keys", termID, "enter").Run()
+			_ = exec.CommandContext(ctx, "hc", "keys", termID, "enter").Run()
 		} else {
-			_ = exec.Command("hc", "keys", termID, "down", "enter").Run()
+			_ = exec.CommandContext(ctx, "hc", "keys", termID, "down", "enter").Run()
 		}
 	default:
-		_ = exec.Command("hc", "keys", termID, "enter").Run()
+		_ = exec.CommandContext(ctx, "hc", "keys", termID, "enter").Run()
 	}
-	return true
+	return true, true
 }
 
-// cleanScreenOutput collapses excessive blank lines from full-height TUI terminal snapshots.
+// cleanScreenOutput collapses excessive blank lines from full-height TUI terminal snapshots
+// while preserving incomplete-history notices.
 func cleanScreenOutput(raw string) string {
 	lines := strings.Split(raw, "\n")
 	var out []string
 	blankRun := 0
 	for _, line := range lines {
 		trimmed := strings.TrimRight(line, " \t\r")
-		if trimmed == "[hc] incomplete: older output may be missing" {
-			continue
-		}
 		if trimmed == "" {
 			blankRun++
 			if blankRun <= 1 {
@@ -393,6 +555,10 @@ func extractLatestReply(brand, screen, prompt string) string {
 	// 1. Locate the end of the most recent sent prompt.
 	startIdx := -1
 	for i := len(lines) - 1; i >= 0; i-- {
+		if strings.Contains(lines[i], "<hc from=") && strings.Contains(lines[i], "</hc>") {
+			startIdx = i + 1
+			break
+		}
 		if strings.Contains(lines[i], "</hc>") {
 			startIdx = i + 1
 			break
@@ -438,7 +604,6 @@ func extractLatestReply(brand, screen, prompt string) string {
 		kept = append(kept, strings.TrimRight(line, " \t\r"))
 	}
 
-	// Trim leading/trailing blank lines and collapse multi-blank runs.
 	res := cleanScreenOutput(strings.Join(kept, "\n"))
 	if res == "" {
 		return screen
@@ -446,16 +611,13 @@ func extractLatestReply(brand, screen, prompt string) string {
 	return res
 }
 
-// stripOpenCodeSidebar removes OpenCode's right-hand sidebar text separated by wide whitespace.
+// stripOpenCodeSidebar removes OpenCode's right-hand sidebar text separated by very wide whitespace.
 func stripOpenCodeSidebar(line string) string {
-	// Lines that are purely far-right sidebar content (40+ leading spaces).
 	trimmedLeft := strings.TrimLeft(line, " ")
 	if len(line)-len(trimmedLeft) >= 40 {
 		return ""
 	}
-	// Strip right-hand column after 12+ consecutive spaces.
-	if idx := strings.Index(line, "            "); idx >= 0 {
-		// Only strip if there's non-space content before the gap (avoid nuking indentation).
+	if idx := strings.Index(line, "                    "); idx >= 0 {
 		if strings.TrimSpace(line[:idx]) != "" {
 			return strings.TrimRight(line[:idx], " \t\r")
 		}
@@ -493,8 +655,7 @@ func isFooterBoundary(brand, trimmed string) bool {
 		}
 	case "opencode":
 		if strings.HasPrefix(trimmed, "╹▀") ||
-			strings.Contains(low, "tok/s") ||
-			strings.Contains(low, "ttft") ||
+			(strings.Contains(low, "tok/s") && strings.Contains(low, "ttft")) ||
 			strings.HasPrefix(trimmed, "Build · ") ||
 			strings.HasPrefix(trimmed, "Plan · ") ||
 			strings.HasPrefix(trimmed, "┃  Build ") ||
@@ -517,16 +678,13 @@ func isClaudeElapsedLine(trimmed string) bool {
 }
 
 func isDividerLine(s string) bool {
-	if len(s) < 20 {
-		return false
-	}
 	runes := []rune(s)
-	if len(runes) < 20 {
+	if len(runes) < 30 {
 		return false
 	}
 	for _, r := range runes {
 		switch r {
-		case '─', '━', '═', '╌', '┄', '-':
+		case '─', '━', '═', '╌', '┄':
 		default:
 			return false
 		}
@@ -540,42 +698,37 @@ var (
 	piCostRe   = regexp.MustCompile(`\$([0-9]+(?:\.[0-9]+)?)`)
 )
 
-func parseCompactTokenCount(numStr, suffix string) int {
-	val, err := strconv.ParseFloat(numStr, 64)
+func parseCompactInt(numStr, suffix string) int {
+	v, err := strconv.ParseFloat(numStr, 64)
 	if err != nil {
 		return 0
 	}
 	switch strings.ToLower(suffix) {
 	case "k":
-		val *= 1000
+		v *= 1000
 	case "m":
-		val *= 1000000
+		v *= 1000000
 	}
-	return int(val + 0.5)
+	return int(v + 0.5)
 }
 
-// parsePiFooterStats extracts cumulative input/output tokens and cost from a Pi TUI footer line
-// (e.g. "↑8 ↓44 R11k W117 CH99.5% $0.001 (sub) ...").
-func parsePiFooterStats(screen string) (inTok, outTok int, costUSD float64, ok bool) {
+func parsePiFooterStats(screen string) (inTok, outTok int, cost float64, ok bool) {
 	lines := strings.Split(screen, "\n")
 	for i := len(lines) - 1; i >= 0; i-- {
 		line := strings.TrimSpace(lines[i])
 		if line == "" {
 			continue
 		}
-		mIn := piInTokRe.FindStringSubmatch(line)
-		mOut := piOutTokRe.FindStringSubmatch(line)
-		if mIn == nil || mOut == nil {
-			continue
-		}
-		inTok = parseCompactTokenCount(mIn[1], mIn[2])
-		outTok = parseCompactTokenCount(mOut[1], mOut[2])
-		if mCost := piCostRe.FindStringSubmatch(line); mCost != nil {
-			if c, err := strconv.ParseFloat(mCost[1], 64); err == nil {
-				costUSD = c
+		inM := piInTokRe.FindStringSubmatch(line)
+		outM := piOutTokRe.FindStringSubmatch(line)
+		if len(inM) == 3 && len(outM) == 3 {
+			inTok = parseCompactInt(inM[1], inM[2])
+			outTok = parseCompactInt(outM[1], outM[2])
+			if cm := piCostRe.FindStringSubmatch(line); len(cm) == 2 {
+				cost, _ = strconv.ParseFloat(cm[1], 64)
 			}
+			return inTok, outTok, cost, true
 		}
-		return inTok, outTok, costUSD, true
 	}
 	return 0, 0, 0, false
 }
@@ -584,17 +737,9 @@ func updatePiFooterStats(sess *state.Session, screen string) {
 	if sess == nil || sess.Brand != "pi" {
 		return
 	}
-	inTok, outTok, costUSD, ok := parsePiFooterStats(screen)
-	if !ok {
-		return
-	}
-	if inTok > 0 {
+	if inTok, outTok, cost, ok := parsePiFooterStats(screen); ok {
 		sess.InputTokens = inTok
-	}
-	if outTok > 0 {
 		sess.OutputTokens = outTok
-	}
-	if costUSD > 0 {
-		sess.CostUSD = costUSD
+		sess.CostUSD = cost
 	}
 }

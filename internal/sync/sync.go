@@ -1,6 +1,7 @@
 package sync
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -10,23 +11,35 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/atakanttl/relay/internal/config"
 )
 
-// BrandResult describes what sync discovered for a single brand.
+// BrandResult describes what sync discovered for a single agent.
 type BrandResult struct {
-	Brand  string
-	Source string
-	Count  int
-	Added  int
-	Err    error
+	Brand  string `json:"agent"`
+	Source string `json:"source"`
+	Count  int    `json:"count"`
+	Added  int    `json:"added"`
+	ErrMsg string `json:"error,omitempty"`
+	Err    error  `json:"-"`
 }
 
-// All syncs model lists for all configured brands and saves the config.
-func All(cfg *config.Config) []BrandResult {
-	var results []BrandResult
+type fetchedBrand struct {
+	brand       string
+	source      string
+	models      []string
+	modelLevels map[string][]string
+	err         error
+}
+
+// All fetches models from installed CLIs outside the config lock, then merges them
+// atomically into config.json via config.Update so concurrent edits are never lost.
+func All(cfg *config.Config) ([]BrandResult, *config.Config, error) {
+	// 1. Fetch from CLIs/caches outside the lock.
+	var fetched []fetchedBrand
 	for _, brand := range cfg.OrderedBrands() {
 		b := cfg.Brands[brand]
 		var models []string
@@ -39,10 +52,10 @@ func All(cfg *config.Config) []BrandResult {
 			source = "pi --list-models"
 			models, err = fetchPiModels(b.Command)
 		case "codex":
-			source = "~/.codex/models_cache.json"
+			source = "codex models_cache.json"
 			models, modelLevels, err = fetchCodexModels()
 		case "claude":
-			source = "~/.claude/cache/model-catalog"
+			source = "claude model-catalog"
 			models, modelLevels, err = fetchClaudeModels()
 		case "opencode":
 			source = "opencode models"
@@ -54,47 +67,104 @@ func All(cfg *config.Config) []BrandResult {
 			continue
 		}
 
-		res := BrandResult{Brand: brand, Source: source, Err: err}
-		if err == nil && len(models) > 0 {
-			existing := map[string]bool{}
+		fetched = append(fetched, fetchedBrand{
+			brand:       brand,
+			source:      source,
+			models:      models,
+			modelLevels: modelLevels,
+			err:         err,
+		})
+	}
+
+	// 2. Atomically reload, merge only discovered models/levels, and persist.
+	var results []BrandResult
+	committed, saveErr := config.Update(func(live *config.Config) error {
+		for _, f := range fetched {
+			res := BrandResult{Brand: f.brand, Source: f.source, Err: f.err}
+			if f.err != nil {
+				res.ErrMsg = f.err.Error()
+				results = append(results, res)
+				continue
+			}
+			b, ok := live.Brands[f.brand]
+			if !ok || len(f.models) == 0 {
+				results = append(results, res)
+				continue
+			}
+
+			existing := make(map[string]bool, len(b.Models))
 			for _, m := range b.Models {
 				existing[m] = true
 			}
+			discoveredSet := make(map[string]bool, len(f.models))
 			added := 0
-			for _, m := range models {
+			for _, m := range f.models {
+				discoveredSet[m] = true
 				if !existing[m] {
 					added++
 				}
 			}
-			// If the current default isn't in the synced models (e.g. fresh user with different subscriptions),
-			// switch to the first discovered model so spawn works out of the box.
-			hasDefault := false
-			for _, m := range models {
-				if m == b.Default {
-					hasDefault = true
-					break
+
+			// Preserve manually added models that aren't in the synced catalog at the end.
+			merged := append([]string(nil), f.models...)
+			for _, m := range b.Models {
+				if !discoveredSet[m] {
+					merged = append(merged, m)
 				}
 			}
-			if !hasDefault {
-				b.Default = models[0]
+			if strings.TrimSpace(b.Default) == "" && len(merged) > 0 {
+				b.Default = merged[0]
 			}
-			b.Models = models
-			if modelLevels != nil {
-				if b.ModelLevels == nil {
-					b.ModelLevels = map[string][]string{}
-				}
-				for m, lvls := range modelLevels {
-					b.ModelLevels[m] = lvls
-				}
+			b.Models = merged
+
+			// Replace authoritative capability snapshot when the source provides per-model levels.
+			if f.modelLevels != nil {
+				b.ModelLevels = f.modelLevels
 			}
-			cfg.Brands[brand] = b
-			res.Count = len(models)
+			live.Brands[f.brand] = b
+			res.Count = len(f.models)
 			res.Added = added
+			results = append(results, res)
 		}
-		results = append(results, res)
+		return nil
+	})
+	if saveErr != nil {
+		return results, cfg, saveErr
 	}
-	_ = config.Save(cfg)
-	return results
+	return results, committed, nil
+}
+
+func runSyncCommand(timeout time.Duration, bin string, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, bin, args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.WaitDelay = 2 * time.Second
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return nil
+		}
+		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	}
+	var stdoutBuf, stderrBuf bytes.Buffer
+	cmd.Stdout = &stdoutBuf
+	cmd.Stderr = &stderrBuf
+
+	if err := cmd.Run(); err != nil {
+		if ctx.Err() == context.DeadlineExceeded {
+			return nil, fmt.Errorf("%s timed out after %s", bin, timeout)
+		}
+		errMsg := strings.TrimSpace(stderrBuf.String())
+		if errMsg == "" {
+			errMsg = strings.TrimSpace(stdoutBuf.String())
+		}
+		if errMsg != "" {
+			return nil, fmt.Errorf("%w: %s", err, errMsg)
+		}
+		return nil, err
+	}
+	return stdoutBuf.Bytes(), nil
 }
 
 func codexHomeDir() (string, error) {
@@ -149,21 +219,24 @@ func fetchCodexModels() ([]string, map[string][]string, error) {
 		seen[s] = true
 		out = append(out, s)
 
-		var lvls []string
-		for _, raw := range m.SupportedReasoningLevels {
-			var str string
-			if err := json.Unmarshal(raw, &str); err == nil && str != "" {
-				lvls = append(lvls, str)
-				continue
+		// Distinguish missing capability metadata (nil) from explicit list.
+		if m.SupportedReasoningLevels != nil {
+			var lvls []string
+			for _, raw := range m.SupportedReasoningLevels {
+				var str string
+				if err := json.Unmarshal(raw, &str); err == nil && str != "" {
+					lvls = append(lvls, str)
+					continue
+				}
+				var obj struct {
+					Effort string `json:"effort"`
+				}
+				if err := json.Unmarshal(raw, &obj); err == nil && obj.Effort != "" {
+					lvls = append(lvls, obj.Effort)
+				}
 			}
-			var obj struct {
-				Effort string `json:"effort"`
-			}
-			if err := json.Unmarshal(raw, &obj); err == nil && obj.Effort != "" {
-				lvls = append(lvls, obj.Effort)
-			}
+			levels[s] = lvls
 		}
-		levels[s] = lvls
 	}
 	if len(out) == 0 {
 		return nil, nil, fmt.Errorf("no models in %s", p)
@@ -182,7 +255,6 @@ func fetchClaudeModels() ([]string, map[string][]string, error) {
 		return nil, nil, err
 	}
 
-	// Prefer the newest full *-cc.json file (contains runtime.effort_levels); fall back to *-cc.badges.json.
 	var bestFull, bestBadges string
 	var bestFullMod, bestBadgesMod time.Time
 	for _, e := range entries {
@@ -231,8 +303,10 @@ func fetchClaudeModels() ([]string, map[string][]string, error) {
 	if err := json.Unmarshal(data, &payload); err != nil {
 		return nil, nil, err
 	}
+	if len(payload.Catalog.Config.Models) == 0 {
+		return nil, nil, fmt.Errorf("no models in %s", bestPath)
+	}
 
-	// Keep the short built-in Claude Code aliases at the top, followed by concrete catalog IDs.
 	out := []string{"sonnet", "opus", "haiku"}
 	seen := map[string]bool{"sonnet": true, "opus": true, "haiku": true}
 	defaultClaudeLevels := []string{"low", "medium", "high", "xhigh", "max"}
@@ -249,7 +323,12 @@ func fetchClaudeModels() ([]string, map[string][]string, error) {
 		seen[id] = true
 		out = append(out, id)
 		if bestFull != "" {
-			levels[id] = m.Runtime.EffortLevels // may be nil/empty if model doesn't support effort
+			if len(m.Runtime.EffortLevels) == 0 {
+				// Explicit empty slice distinguishes "unsupported" from "unknown".
+				levels[id] = []string{}
+			} else {
+				levels[id] = m.Runtime.EffortLevels
+			}
 		}
 	}
 	return out, levels, nil
@@ -259,14 +338,8 @@ func fetchOpenCodeModels(bin string) ([]string, error) {
 	if bin == "" {
 		bin = "opencode"
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-
-	raw, err := exec.CommandContext(ctx, bin, "models").Output()
+	raw, err := runSyncCommand(15*time.Second, bin, "models")
 	if err != nil {
-		if ee, ok := err.(*exec.ExitError); ok && len(ee.Stderr) > 0 {
-			return nil, fmt.Errorf("%w: %s", err, strings.TrimSpace(string(ee.Stderr)))
-		}
 		return nil, err
 	}
 
@@ -303,20 +376,11 @@ func fetchAgyModels(bin string) ([]string, error) {
 	if bin == "" {
 		bin = "agy"
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-
-	raw, err := exec.CommandContext(ctx, bin, "models").CombinedOutput()
-	outStr := strings.TrimSpace(string(raw))
+	raw, err := runSyncCommand(15*time.Second, bin, "models")
 	if err != nil {
-		// Return concise error message (e.g., sign-in required) without clobbering existing list.
-		lines := strings.Split(outStr, "\n")
-		msg := outStr
-		if len(lines) > 0 {
-			msg = strings.TrimSpace(lines[len(lines)-1])
-		}
-		return nil, fmt.Errorf("%s", msg)
+		return nil, err
 	}
+	outStr := strings.TrimSpace(string(raw))
 
 	seen := map[string]bool{}
 	var out []string
@@ -337,26 +401,21 @@ func fetchPiModels(bin string) ([]string, error) {
 	if bin == "" {
 		bin = "pi"
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-
-	raw, err := exec.CommandContext(ctx, bin, "--list-models").Output()
+	raw, err := runSyncCommand(15*time.Second, bin, "--list-models")
 	if err != nil {
-		if ee, ok := err.(*exec.ExitError); ok && len(ee.Stderr) > 0 {
-			return nil, fmt.Errorf("%w: %s", err, strings.TrimSpace(string(ee.Stderr)))
-		}
 		return nil, err
 	}
 
 	seen := map[string]bool{}
 	var out []string
+	sawHeader := false
 	for _, line := range strings.Split(string(raw), "\n") {
 		fields := strings.Fields(line)
-		// `pi --list-models` prints a table with at least 4 columns: provider model context max-out ...
-		if len(fields) < 4 {
+		if len(fields) >= 2 && fields[0] == "provider" && fields[1] == "model" {
+			sawHeader = true
 			continue
 		}
-		if fields[0] == "provider" && fields[1] == "model" {
+		if !sawHeader || len(fields) < 4 {
 			continue
 		}
 		id := fields[0] + "/" + fields[1]

@@ -61,8 +61,8 @@ Worktrees are created beside the repo as `<repo>-relay-<name>` on branch `relay/
 
 ## Permissions & Safety
 
-- Subagents start with workspace-edit approval enabled (`claude --permission-mode acceptEdits`, `codex --approve-for-me`, `agy --mode accept-edits`, `opencode --auto`). Only run `relay` on repositories you trust.
-- Optional `trust-path` pre-trust hook on `hc` is disabled by default; set `RELAY_TRUST_PATH=1` to opt in.
+- Subagents start with edit/tool approvals configured per CLI: `claude --permission-mode acceptEdits`, `codex --approve-for-me`, `agy --mode accept-edits`, and `opencode --auto` (which approves non-denied permissions broadly; set `RELAY_OPENCODE_AUTO=0` to disable `--auto`). Only run `relay` on repositories you trust.
+- Automatic workspace trust prompts and the optional `trust-path` hook on `hc` are disabled by default; set `RELAY_AUTO_TRUST=1` or `RELAY_TRUST_PATH=1` to opt in.
 - Recursion guard: `RELAY_DEPTH` limits nested spawns to `2` by default (override with `RELAY_MAX_DEPTH`).
 
 ## Files

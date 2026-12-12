@@ -204,13 +204,15 @@ type Model struct {
 
 	sessions []*state.Session
 
-	inputMode       inputMode
-	inputBuf        string
-	confirmKillAll  bool
-	statusMsg       string
-	statusErr       bool
-	width           int
-	height          int
+	inputMode          inputMode
+	inputBuf           string
+	confirmKillAll     bool
+	confirmKillTargets []*state.Session
+	syncSeq            int
+	statusMsg          string
+	statusErr          bool
+	width              int
+	height             int
 }
 
 // Run launches the interactive Bubble Tea TUI.
@@ -222,21 +224,21 @@ func Run(cfg *config.Config) error {
 }
 
 func newModel(cfg *config.Config) Model {
-	sessions, err := backend.Reconcile()
-	if err != nil {
-		if st, loadErr := state.Load(); loadErr == nil && st != nil {
-			sessions = st.List()
-		}
+	m := Model{
+		cfg:    cfg,
+		brands: cfg.OrderedBrands(),
 	}
-	return Model{
-		cfg:      cfg,
-		brands:   cfg.OrderedBrands(),
-		sessions: sessions,
+	if st, err := state.Load(); err == nil && st != nil {
+		m.sessions = st.List()
+	} else if err != nil {
+		m.setErr("Load sessions: " + err.Error())
 	}
+	return m
 }
 
 func (m Model) Init() tea.Cmd {
-	return nil
+	// Reconcile sessions asynchronously so a slow/stalled `hc` never freezes TUI startup.
+	return runReconcileCmd()
 }
 
 func (m Model) currentBrandKey() string {
@@ -270,19 +272,37 @@ func (m Model) currentBrandItems() []listItem {
 	return items
 }
 
-func (m *Model) reloadSessions() {
-	sessions, err := backend.Reconcile()
-	if err != nil {
-		m.setErr(err.Error())
-		return
+func (m *Model) clampIndices() {
+	if m.brandIdx >= len(m.brands) && len(m.brands) > 0 {
+		m.brandIdx = len(m.brands) - 1
 	}
-	m.sessions = sessions
+	if len(m.brands) == 0 {
+		m.brandIdx = 0
+	}
+	items := m.currentBrandItems()
+	if m.itemIdx >= len(items) && len(items) > 0 {
+		m.itemIdx = len(items) - 1
+	}
+	if len(items) == 0 {
+		m.itemIdx = 0
+	}
 	if m.sessionIdx >= len(m.sessions) && len(m.sessions) > 0 {
 		m.sessionIdx = len(m.sessions) - 1
 	}
 	if len(m.sessions) == 0 {
 		m.sessionIdx = 0
 	}
+}
+
+func (m *Model) reloadSessions() error {
+	sessions, err := backend.Reconcile()
+	if err != nil {
+		m.setErr(err.Error())
+		return err
+	}
+	m.sessions = sessions
+	m.clampIndices()
+	return nil
 }
 
 func (m *Model) setStatus(msg string) {
@@ -296,8 +316,16 @@ func (m *Model) setErr(msg string) {
 }
 
 type syncDoneMsg struct {
+	seq     int
 	cfg     *config.Config
 	results []modelsync.BrandResult
+	saveErr error
+}
+
+type reconcileDoneMsg struct {
+	sessions []*state.Session
+	err      error
+	announce bool
 }
 
 type attachDoneMsg struct {
@@ -306,11 +334,18 @@ type attachDoneMsg struct {
 }
 
 // runSyncCmd syncs a deep clone of cfg to avoid concurrent map read/write races with View/Update.
-func runSyncCmd(cfg *config.Config) tea.Cmd {
+func runSyncCmd(cfg *config.Config, seq int) tea.Cmd {
 	cloned := cfg.Clone()
 	return func() tea.Msg {
-		res := modelsync.All(cloned)
-		return syncDoneMsg{cfg: cloned, results: res}
+		res, committed, saveErr := modelsync.All(cloned)
+		return syncDoneMsg{seq: seq, cfg: committed, results: res, saveErr: saveErr}
+	}
+}
+
+func runReconcileCmd() tea.Cmd {
+	return func() tea.Msg {
+		sessions, err := backend.Reconcile()
+		return reconcileDoneMsg{sessions: sessions, err: err}
 	}
 }
 
@@ -321,10 +356,30 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.height = msg.Height
 		return m, nil
 
+	case reconcileDoneMsg:
+		if msg.err != nil {
+			m.setErr("Refresh failed: " + msg.err.Error())
+			return m, nil
+		}
+		m.sessions = msg.sessions
+		m.clampIndices()
+		if msg.announce {
+			m.setStatus("Refreshed sessions")
+		}
+		return m, nil
+
 	case syncDoneMsg:
+		if msg.seq != m.syncSeq {
+			return m, nil
+		}
+		if msg.saveErr != nil {
+			m.setErr("Sync save failed: " + msg.saveErr.Error())
+			return m, nil
+		}
 		if msg.cfg != nil {
 			m.cfg = msg.cfg
 			m.brands = msg.cfg.OrderedBrands()
+			m.clampIndices()
 		}
 		var okParts []string
 		var errParts []string
@@ -343,15 +398,20 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case attachDoneMsg:
-		m.reloadSessions()
 		if msg.err != nil {
 			m.setErr(fmt.Sprintf("Attach %s: %v", msg.name, msg.err))
 		} else {
-			m.setStatus(fmt.Sprintf("Detached from %s", msg.name))
+			m.setStatus(fmt.Sprintf("Returned from %s", msg.name))
 		}
-		return m, nil
+		return m, runReconcileCmd()
 
 	case tea.KeyMsg:
+		// Clear kill-all confirmation on ANY intervening key other than 'K' (including global shortcuts).
+		if msg.String() != "K" {
+			m.confirmKillAll = false
+			m.confirmKillTargets = nil
+		}
+
 		if m.inputMode != inputNone {
 			return m.handleInputKey(msg)
 		}
@@ -362,18 +422,16 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "tab":
 			if m.activeTab == tabModels {
 				m.activeTab = tabSessions
-				m.reloadSessions()
-			} else {
-				m.activeTab = tabModels
+				return m, runReconcileCmd()
 			}
+			m.activeTab = tabModels
 			return m, nil
 		case "1":
 			m.activeTab = tabModels
 			return m, nil
 		case "2":
 			m.activeTab = tabSessions
-			m.reloadSessions()
-			return m, nil
+			return m, runReconcileCmd()
 		}
 
 		if m.activeTab == tabModels {
@@ -400,23 +458,27 @@ func (m Model) handleInputKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		key := m.currentBrandKey()
-		b := m.cfg.Brands[key]
 		if mode == inputAddModel {
-			exists := false
-			for _, existing := range b.Models {
-				if existing == val {
-					exists = true
-					break
+			committed, err := config.Update(func(live *config.Config) error {
+				b := live.Brands[key]
+				exists := false
+				for _, existing := range b.Models {
+					if existing == val {
+						exists = true
+						break
+					}
 				}
-			}
-			if !exists {
-				b.Models = append(b.Models, val)
-			}
-			b.Default = val
-			m.cfg.Brands[key] = b
-			if err := config.Save(m.cfg); err != nil {
+				if !exists {
+					b.Models = append(b.Models, val)
+				}
+				b.Default = val
+				live.Brands[key] = b
+				return nil
+			})
+			if err != nil {
 				m.setErr(err.Error())
 			} else {
+				m.cfg = committed
 				m.setStatus(fmt.Sprintf("Set %s default model → %s", key, val))
 			}
 		} else if mode == inputAddAlias {
@@ -425,16 +487,21 @@ func (m Model) handleInputKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				m.setErr("Format: alias=model-id (e.g. luna=gpt-6-luna)")
 				return m, nil
 			}
-			alias := strings.TrimSpace(parts[0])
+			alias := strings.ToLower(strings.TrimSpace(parts[0]))
 			target := strings.TrimSpace(parts[1])
-			if b.Aliases == nil {
-				b.Aliases = map[string]string{}
-			}
-			b.Aliases[alias] = target
-			m.cfg.Brands[key] = b
-			if err := config.Save(m.cfg); err != nil {
+			committed, err := config.Update(func(live *config.Config) error {
+				b := live.Brands[key]
+				if b.Aliases == nil {
+					b.Aliases = map[string]string{}
+				}
+				b.Aliases[alias] = target
+				live.Brands[key] = b
+				return nil
+			})
+			if err != nil {
 				m.setErr(err.Error())
 			} else {
+				m.cfg = committed
 				m.setStatus(fmt.Sprintf("Saved alias %s:%s → %s", key, alias, target))
 			}
 		}
@@ -445,9 +512,14 @@ func (m Model) handleInputKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.inputBuf = string(runes[:len(runes)-1])
 		}
 		return m, nil
+	case tea.KeySpace:
+		m.inputBuf += " "
+		return m, nil
 	default:
-		if msg.Type == tea.KeyRunes || msg.Type == tea.KeySpace {
-			m.inputBuf += msg.String()
+		// Append msg.Runes directly (never msg.String()) so Bubble Tea bracketed paste
+		// does not wrap pasted text in "[" and "]".
+		if msg.Type == tea.KeyRunes && len(msg.Runes) > 0 {
+			m.inputBuf += string(msg.Runes)
 		}
 		return m, nil
 	}
@@ -491,12 +563,16 @@ func (m Model) handleModelsKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		if key != "" && m.itemIdx < len(items) {
 			it := items[m.itemIdx]
-			b := m.cfg.Brands[key]
-			b.Default = it.value
-			m.cfg.Brands[key] = b
-			if err := config.Save(m.cfg); err != nil {
+			committed, err := config.Update(func(live *config.Config) error {
+				b := live.Brands[key]
+				b.Default = it.value
+				live.Brands[key] = b
+				return nil
+			})
+			if err != nil {
 				m.setErr(err.Error())
 			} else {
+				m.cfg = committed
 				m.setStatus(fmt.Sprintf("Set %s default → %s", key, it.value))
 			}
 		}
@@ -520,10 +596,14 @@ func (m Model) handleModelsKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 					break
 				}
 			}
-			m.cfg.SetModelEffort(key, targetModel, next)
-			if err := config.Save(m.cfg); err != nil {
+			committed, err := config.Update(func(live *config.Config) error {
+				live.SetModelEffort(key, targetModel, next)
+				return nil
+			})
+			if err != nil {
 				m.setErr(err.Error())
 			} else {
+				m.cfg = committed
 				label := next
 				if label == "" {
 					label = "(cli default)"
@@ -540,49 +620,51 @@ func (m Model) handleModelsKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.inputBuf = ""
 		m.setStatus(fmt.Sprintf("Add alias for %s (format: alias=model-id):", key))
 	case "s":
+		m.syncSeq++
 		m.setStatus("Syncing models from installed CLIs...")
-		return m, runSyncCmd(m.cfg)
+		return m, runSyncCmd(m.cfg, m.syncSeq)
 	case "d":
 		if m.focusPane == paneItems && key != "" && m.itemIdx < len(items) {
 			it := items[m.itemIdx]
-			b := m.cfg.Brands[key]
-			if it.kind == itemModel {
-				var filtered []string
-				for _, mdl := range b.Models {
-					if mdl != it.value {
-						filtered = append(filtered, mdl)
+			var status string
+			committed, err := config.Update(func(live *config.Config) error {
+				b := live.Brands[key]
+				if it.kind == itemModel {
+					var filtered []string
+					for _, mdl := range b.Models {
+						if mdl != it.value {
+							filtered = append(filtered, mdl)
+						}
 					}
-				}
-				b.Models = filtered
-				if b.Default == it.value {
-					if len(filtered) > 0 {
-						b.Default = filtered[0]
-					} else {
-						b.Default = ""
+					b.Models = filtered
+					if b.Default == it.value {
+						if len(filtered) > 0 {
+							b.Default = filtered[0]
+						} else {
+							b.Default = ""
+						}
 					}
+					status = fmt.Sprintf("Removed model %s from %s", it.value, key)
+				} else {
+					delete(b.Aliases, it.label)
+					status = fmt.Sprintf("Removed alias %s from %s", it.label, key)
 				}
-				m.setStatus(fmt.Sprintf("Removed model %s from %s", it.value, key))
-			} else {
-				delete(b.Aliases, it.label)
-				m.setStatus(fmt.Sprintf("Removed alias %s from %s", it.label, key))
-			}
-			m.cfg.Brands[key] = b
-			if err := config.Save(m.cfg); err != nil {
+				live.Brands[key] = b
+				return nil
+			})
+			if err != nil {
 				m.setErr(err.Error())
+			} else {
+				m.cfg = committed
+				m.setStatus(status)
 			}
-			newLen := len(m.currentBrandItems())
-			if m.itemIdx >= newLen && newLen > 0 {
-				m.itemIdx = newLen - 1
-			}
+			m.clampIndices()
 		}
 	}
 	return m, nil
 }
 
 func (m Model) handleSessionsKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
-	if msg.String() != "K" {
-		m.confirmKillAll = false
-	}
 	switch msg.String() {
 	case "up", "k":
 		if m.sessionIdx > 0 {
@@ -593,8 +675,10 @@ func (m Model) handleSessionsKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.sessionIdx++
 		}
 	case "r":
-		m.reloadSessions()
-		m.setStatus("Refreshed sessions")
+		return m, func() tea.Msg {
+			sessions, err := backend.Reconcile()
+			return reconcileDoneMsg{sessions: sessions, err: err, announce: true}
+		}
 	case "a":
 		if len(m.sessions) > 0 && m.sessionIdx < len(m.sessions) {
 			sel := m.sessions[m.sessionIdx]
@@ -625,9 +709,21 @@ func (m Model) handleSessionsKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		} else if len(pruned) == 0 {
 			m.setStatus("No exited sessions to prune")
 		} else {
-			m.setStatus(fmt.Sprintf("Pruned %d exited session(s): %s", len(pruned), strings.Join(pruned, ", ")))
+			names := make([]string, 0, len(pruned))
+			kept := 0
+			for _, p := range pruned {
+				names = append(names, p.Name)
+				if p.WorktreeKept {
+					kept++
+				}
+			}
+			status := fmt.Sprintf("Pruned %d exited session(s): %s", len(pruned), strings.Join(names, ", "))
+			if kept > 0 {
+				status += fmt.Sprintf(" (%d worktree(s) kept)", kept)
+			}
+			m.setStatus(status)
 		}
-		m.reloadSessions()
+		return m, runReconcileCmd()
 	case "x":
 		if len(m.sessions) > 0 && m.sessionIdx < len(m.sessions) {
 			name := m.sessions[m.sessionIdx].Name
@@ -637,17 +733,18 @@ func (m Model) handleSessionsKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			} else {
 				status := fmt.Sprintf("Killed %s", name)
 				if info != nil {
-					if info.Note != "" {
-						status += " · " + info.Note
-					} else if info.WorktreeKept {
+					if info.WorktreeKept {
 						status += fmt.Sprintf(" · worktree kept: %s (%s)", info.WorktreeBranch, info.WorktreePath)
 					} else if info.WorktreeRemoved {
 						status += " · worktree removed"
 					}
+					if info.Note != "" {
+						status += " · " + info.Note
+					}
 				}
 				m.setStatus(status)
 			}
-			m.reloadSessions()
+			return m, runReconcileCmd()
 		}
 	case "K":
 		if len(m.sessions) == 0 {
@@ -656,17 +753,30 @@ func (m Model) handleSessionsKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		if !m.confirmKillAll {
 			m.confirmKillAll = true
-			m.setErr(fmt.Sprintf("Press K again to kill ALL %d session(s) across all projects", len(m.sessions)))
+			m.confirmKillTargets = append([]*state.Session(nil), m.sessions...)
+			m.setErr(fmt.Sprintf("Press K again to kill ALL %d displayed session(s) across all projects", len(m.confirmKillTargets)))
 			return m, nil
 		}
+		targets := m.confirmKillTargets
 		m.confirmKillAll = false
-		killed, err := backend.KillAll()
+		m.confirmKillTargets = nil
+		killed, err := backend.KillGenerations(targets)
 		if err != nil {
-			m.setErr(err.Error())
+			m.setErr(fmt.Sprintf("Killed %d, errors: %v", len(killed), err))
 		} else {
-			m.setStatus(fmt.Sprintf("Killed %d session(s)", len(killed)))
+			kept := 0
+			for _, k := range killed {
+				if k.WorktreeKept {
+					kept++
+				}
+			}
+			status := fmt.Sprintf("Killed %d session(s)", len(killed))
+			if kept > 0 {
+				status += fmt.Sprintf(" (%d worktree(s) kept)", kept)
+			}
+			m.setStatus(status)
 		}
-		m.reloadSessions()
+		return m, runReconcileCmd()
 	}
 	return m, nil
 }
@@ -734,7 +844,7 @@ func (m Model) viewHeader(totalW int) string {
 	)
 
 	var badge string
-	if os.Getenv("HC_TERMINAL_ID") != "" {
+	if detected, err := backend.DetectBackend("auto"); err == nil && detected == "hc" {
 		badge = backendBadgeHC.Render("● hc")
 	} else {
 		badge = backendBadgeHL.Render("◎ headless")
@@ -930,8 +1040,8 @@ func (m Model) viewModels(totalW int) string {
 	}
 	right.WriteString(mutedStyle.Render(strings.Repeat("─", rightInnerW)) + "\n")
 
-	// Calculate visible item window
-	headerLines := 5 // title + effort + rule + section header + scroll hint buffer
+	// Reserve lines conservatively: title(1) + effort(1) + rule(1) + up/down hints(2) + Models/Aliases headers(3).
+	headerLines := 8
 	maxVisible := innerH - headerLines
 	if maxVisible < 3 {
 		maxVisible = 3
@@ -1085,10 +1195,11 @@ func (m Model) renderSessionList(paneW, innerH int) string {
 		icon, col := brandAccent(s.Brand)
 
 		cursor := "  "
-		nameStr := lipgloss.NewStyle().Foreground(colorText).Bold(true).Render(s.Name)
+		displayName := truncateText(s.Name, innerW-22)
+		nameStr := lipgloss.NewStyle().Foreground(colorText).Bold(true).Render(displayName)
 		if isSel {
 			cursor = lipgloss.NewStyle().Foreground(colorMauve).Bold(true).Render("▸ ")
-			nameStr = selectedRowStyle.Render(s.Name)
+			nameStr = selectedRowStyle.Render(displayName)
 		}
 
 		statusBadge := alivePillStyle.Render("● alive")
@@ -1172,7 +1283,7 @@ func (m Model) renderSessionDetail(paneW, innerH int) string {
 	}
 
 	b.WriteString("\n" + sectionStyle.Render("Last Output") + "\n")
-	preview := strings.TrimSpace(s.LastOutput)
+	preview := strings.TrimSpace(backend.SanitizeDisplayText(s.LastOutput))
 	if preview == "" {
 		preview = "(no captured output yet)"
 	}

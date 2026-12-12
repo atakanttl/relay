@@ -21,7 +21,7 @@ Never kill-and-respawn on a bad answer, and **do NOT auto-kill a subagent immedi
    ```
    - Agents: `pi`, `codex`, `claude`, `agy` (or `gemini`), `opencode`.
    - Put flags (`-m`, `--effort`, `--name`, `--cwd`, `--worktree`, `-f`, `--bg`) before the prompt (or use `--` before prompts starting with `-`).
-   - Subagents run with workspace-edit approval enabled (`acceptEdits` / `--approve-for-me` / `--auto`); only spawn them on trusted repositories.
+   - Subagents run with edit/tool approval flags (`claude acceptEdits`, `codex --approve-for-me`, `agy accept-edits`, `opencode --auto` unless `RELAY_OPENCODE_AUTO=0`); only spawn them on trusted repositories.
    - For long/multi-line prompts, pass `-` (or pipe stdin) to avoid shell quoting issues, or `-f <file>` to prepend a brief/context file.
    - Pass `--worktree` when spawning parallel subagents that edit code in the same git repo (creates `<repo>-relay-<name>`, requires ≥1 git commit).
    - **Herdr (`hc`) only:** Use `--bg` to launch multiple subagents in parallel, then `relay wait --any` or `relay wait --all` (scoped to this terminal's children). Outside Herdr (headless backend), `spawn` runs synchronously.

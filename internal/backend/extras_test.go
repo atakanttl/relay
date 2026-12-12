@@ -2,14 +2,29 @@ package backend
 
 import (
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/atakanttl/relay/internal/config"
 	"github.com/atakanttl/relay/internal/state"
 )
+
+func isolateBackendTestEnv(t *testing.T) string {
+	t.Helper()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_STATE_HOME", filepath.Join(home, "state"))
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "config"))
+	t.Setenv("CODEX_HOME", filepath.Join(home, ".codex"))
+	t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(home, ".claude"))
+	t.Setenv("RELAY_TRUST_PATH", "0")
+	t.Setenv("RELAY_AUTO_TRUST", "0")
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	return home
+}
 
 func TestParseHCLsJSON(t *testing.T) {
 	arrJSON := []byte(`[{"address":"t1","name":"s1","state":"live"},{"address":"t2","name":"s2","state":"finished"}]`)
@@ -29,31 +44,49 @@ func TestParseHCLsJSON(t *testing.T) {
 	if len(terms) != 1 || terms[0].Address != "t3" || terms[0].Name != "s3" {
 		t.Fatalf("unexpected object parse: %+v", terms)
 	}
+
+	// Unknown JSON object without "terminals" key must fail rather than decoding as empty!
+	if _, err := parseHCLsJSON([]byte(`{"unknown":[]}`)); err == nil {
+		t.Fatalf("expected error for JSON object missing terminals key")
+	}
+}
+
+func TestValidateHCWaitJSON(t *testing.T) {
+	if err := validateHCWaitJSON([]byte(`{"ended":true,"reason":"status","status":"done"}`)); err != nil {
+		t.Fatalf("expected valid done wait JSON, got %v", err)
+	}
+	if err := validateHCWaitJSON([]byte(`{"ended":false,"reason":"timeout","terminal":"t7"}`)); err == nil {
+		t.Fatalf("expected error for timeout wait JSON")
+	}
+	if err := validateHCWaitJSON([]byte(`{"ended":true,"reason":"status","status":"blocked"}`)); err == nil {
+		t.Fatalf("expected error for blocked wait JSON")
+	}
 }
 
 func TestReconcileStore(t *testing.T) {
 	st := &state.Store{
 		Sessions: map[string]*state.Session{
-			"hc-live-id":   {Name: "hc-live-id", Backend: "hc", TerminalID: "t1"},
-			"hc-live-name": {Name: "hc-live-name", Backend: "hc", TerminalID: "old"},
-			"hc-exited":    {Name: "hc-exited", Backend: "hc", TerminalID: "t99"},
-			"headless-1":   {Name: "headless-1", Backend: "headless"},
+			"hc-live-id":  {Name: "hc-live-id", Generation: "g1", Backend: "hc", TerminalID: "t1"},
+			"hc-mismatch": {Name: "hc-mismatch", Generation: "g-old", Backend: "hc", TerminalID: "t2"},
+			"hc-exited":   {Name: "hc-exited", Backend: "hc", TerminalID: "t99"},
+			"headless-1":  {Name: "headless-1", Backend: "headless"},
 		},
 	}
 
 	terms := []hcTerminal{
-		{Address: "t1", Name: "other", State: "live"},
-		{Address: "t2", Name: "hc-live-name", State: "live"},
+		{Address: "t1", Name: "hc-live-id", State: "live", Status: "working", Labels: map[string]string{"relay_gen": "g1"}},
+		{Address: "t2", Name: "hc-mismatch", State: "live", Labels: map[string]string{"relay_gen": "g-new"}},
 		{Address: "t99", Name: "hc-exited", State: "finished"},
 	}
 
 	reconcileStore(st, terms, true)
 
-	if st.Sessions["hc-live-id"].Status != "alive" {
-		t.Fatalf("hc-live-id status = %q, want alive", st.Sessions["hc-live-id"].Status)
+	if st.Sessions["hc-live-id"].Status != "alive" || st.Sessions["hc-live-id"].Activity != "busy" {
+		t.Fatalf("hc-live-id = (%q, %q), want (alive, busy)", st.Sessions["hc-live-id"].Status, st.Sessions["hc-live-id"].Activity)
 	}
-	if st.Sessions["hc-live-name"].Status != "alive" {
-		t.Fatalf("hc-live-name status = %q, want alive", st.Sessions["hc-live-name"].Status)
+	// Recycled terminal with a different relay_gen label must NOT be treated as alive.
+	if st.Sessions["hc-mismatch"].Status != "exited" {
+		t.Fatalf("hc-mismatch status = %q, want exited", st.Sessions["hc-mismatch"].Status)
 	}
 	if st.Sessions["hc-exited"].Status != "exited" {
 		t.Fatalf("hc-exited status = %q, want exited", st.Sessions["hc-exited"].Status)
@@ -71,8 +104,7 @@ func TestReconcileStore(t *testing.T) {
 }
 
 func TestReconcileAndPruneWithMockHC(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
+	isolateBackendTestEnv(t)
 
 	binDir := t.TempDir()
 	hcScript := filepath.Join(binDir, "hc")
@@ -89,13 +121,13 @@ exit 0
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
 	now := time.Now()
-	if err := state.Put(&state.Session{Name: "s-alive", Backend: "hc", TerminalID: "t-alive", CreatedAt: now}); err != nil {
+	if err := state.Put(&state.Session{Name: "s-alive", Backend: "hc", TerminalID: "t-alive", CreatedAt: now, Activity: "idle"}); err != nil {
 		t.Fatal(err)
 	}
 	if err := state.Put(&state.Session{Name: "s-dead", Backend: "hc", TerminalID: "t-dead", CreatedAt: now.Add(-time.Second)}); err != nil {
 		t.Fatal(err)
 	}
-	if err := state.Put(&state.Session{Name: "s-headless", Backend: "headless", CreatedAt: now.Add(-2 * time.Second)}); err != nil {
+	if err := state.Put(&state.Session{Name: "s-busy", Backend: "headless", CreatedAt: now.Add(-time.Hour), LastTurnAt: now.Add(-time.Hour), Activity: "busy"}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -107,23 +139,24 @@ exit 0
 		t.Fatalf("len(list) = %d, want 3", len(list))
 	}
 
-	pruned, err := Prune()
+	// PruneOlderThan must prune s-dead, and must NOT prune s-busy even though its LastTurnAt is 1h old!
+	pruned, err := PruneOlderThan(10 * time.Minute)
 	if err != nil {
-		t.Fatalf("Prune failed: %v", err)
+		t.Fatalf("PruneOlderThan failed: %v", err)
 	}
-	if len(pruned) != 1 || pruned[0] != "s-dead" {
-		t.Fatalf("pruned = %v, want [s-dead]", pruned)
+	if len(pruned) != 1 || pruned[0].Name != "s-dead" {
+		t.Fatalf("pruned = %+v, want [s-dead]", pruned)
 	}
 
 	st, err := state.Load()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(st.Sessions) != 2 {
-		t.Fatalf("remaining sessions = %d, want 2", len(st.Sessions))
-	}
 	if _, ok := st.Sessions["s-dead"]; ok {
 		t.Fatalf("s-dead should have been pruned")
+	}
+	if _, ok := st.Sessions["s-busy"]; !ok {
+		t.Fatalf("active s-busy should NOT have been pruned")
 	}
 }
 
@@ -136,7 +169,8 @@ func TestParseHCWaitAnyTargets(t *testing.T) {
 	}{
 		{`{"terminal":"t1"}`, []string{"t1"}},
 		{`{"address":"t2","reason":"done"}`, []string{"t2"}},
-		{`{"terminals":[{"address":"t3","name":"s3"}]}`, []string{"t3", "s3"}},
+		{`{"terminal":"t-parent","reason":"message"}`, nil},
+		{`{"terminal":"t-parent","reason":"timeout","ended":false}`, nil},
 		{
 			`{
 				"terminal": "t-parent",
@@ -167,13 +201,12 @@ func initTempGitRepo(t *testing.T) string {
 	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
 	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
 	dir := t.TempDir()
-	// Resolve symlinks (e.g. /var -> /private/var on macOS) to match git rev-parse --show-toplevel.
 	if resolved, err := filepath.EvalSymlinks(dir); err == nil {
 		dir = resolved
 	}
 	run := func(args ...string) {
 		t.Helper()
-		cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+		cmd := gitCmd(dir, args...)
 		out, err := cmd.CombinedOutput()
 		if err != nil {
 			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
@@ -182,37 +215,48 @@ func initTempGitRepo(t *testing.T) string {
 	run("init")
 	run("config", "user.email", "test@example.com")
 	run("config", "user.name", "Test")
+	if err := os.WriteFile(filepath.Join(dir, ".gitignore"), []byte("*.ignored\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(filepath.Join(dir, "README.md"), []byte("init\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	run("add", "README.md")
+	run("add", ".gitignore", "README.md")
 	run("commit", "-m", "initial")
 	return dir
 }
 
 func TestWorktreeSetupAndKillWithInfo(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	isolateBackendTestEnv(t)
 
 	// Non-git dir should fail clearly.
 	nonGit := t.TempDir()
-	if _, _, _, err := setupWorktree(nonGit, "bad"); err == nil {
+	if _, _, _, _, err := setupWorktree(nonGit, "bad"); err == nil {
 		t.Fatalf("expected error for non-git directory")
 	}
 
 	repo := initTempGitRepo(t)
+	otherRepo := initTempGitRepo(t)
+	// Inherited GIT_DIR/GIT_WORK_TREE pointing to another repo must NOT hijack setupWorktree!
+	t.Setenv("GIT_DIR", filepath.Join(otherRepo, ".git"))
+	t.Setenv("GIT_WORK_TREE", otherRepo)
 
 	// 1. Clean worktree with 0 commits ahead -> removed.
-	wt1, br1, root1, err := setupWorktree(repo, "clean-wt")
+	wt1, br1, root1, base1, err := setupWorktree(repo, "clean-wt")
 	if err != nil {
 		t.Fatalf("setupWorktree failed: %v", err)
 	}
+	if root1 != repo {
+		t.Fatalf("worktree created in wrong repo %q, want %q", root1, repo)
+	}
 	if err := state.Put(&state.Session{
-		Name:           "clean-wt",
-		Backend:        "headless",
-		CWD:            wt1,
-		WorktreePath:   wt1,
-		WorktreeBranch: br1,
-		WorktreeRepo:   root1,
+		Name:               "clean-wt",
+		Backend:            "headless",
+		CWD:                wt1,
+		WorktreePath:       wt1,
+		WorktreeBranch:     br1,
+		WorktreeRepo:       root1,
+		WorktreeBaseCommit: base1,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -227,87 +271,115 @@ func TestWorktreeSetupAndKillWithInfo(t *testing.T) {
 		t.Fatalf("expected worktree %s to be removed", wt1)
 	}
 
-	// 2. Dirty worktree -> kept with note.
-	wt2, br2, root2, err := setupWorktree(repo, "dirty-wt")
+	// 2. Worktree with an ignored file -> MUST be kept (not silently wiped!).
+	wt2, br2, root2, base2, err := setupWorktree(repo, "ignored-wt")
 	if err != nil {
-		t.Fatalf("setupWorktree dirty failed: %v", err)
+		t.Fatalf("setupWorktree ignored failed: %v", err)
 	}
-	if err := os.WriteFile(filepath.Join(wt2, "dirty.txt"), []byte("uncommitted"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(wt2, "secret.ignored"), []byte("keep me"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := state.Put(&state.Session{
-		Name:           "dirty-wt",
-		Backend:        "headless",
-		CWD:            wt2,
-		WorktreePath:   wt2,
-		WorktreeBranch: br2,
-		WorktreeRepo:   root2,
+		Name:               "ignored-wt",
+		Backend:            "headless",
+		CWD:                wt2,
+		WorktreePath:       wt2,
+		WorktreeBranch:     br2,
+		WorktreeRepo:       root2,
+		WorktreeBaseCommit: base2,
 	}); err != nil {
 		t.Fatal(err)
 	}
-	res2, err := KillWithInfo("dirty-wt")
+	res2, err := KillWithInfo("ignored-wt")
 	if err != nil {
-		t.Fatalf("KillWithInfo(dirty-wt) failed: %v", err)
+		t.Fatalf("KillWithInfo(ignored-wt) failed: %v", err)
 	}
-	if !res2.WorktreeKept || res2.WorktreeRemoved || !strings.Contains(res2.Note, "uncommitted") {
-		t.Fatalf("expected WorktreeKept with uncommitted note, got %+v", res2)
+	if !res2.WorktreeKept || res2.WorktreeRemoved {
+		t.Fatalf("expected ignored-file worktree to be kept, got %+v", res2)
 	}
 
-	// 3. Clean worktree with 1 commit ahead -> kept with note.
-	wt3, br3, root3, err := setupWorktree(repo, "ahead-wt")
+	// 3. Detached HEAD commit in worktree -> MUST be kept!
+	wt3, br3, root3, base3, err := setupWorktree(repo, "detached-wt")
 	if err != nil {
-		t.Fatalf("setupWorktree ahead failed: %v", err)
+		t.Fatalf("setupWorktree detached failed: %v", err)
 	}
-	if err := os.WriteFile(filepath.Join(wt3, "committed.txt"), []byte("hi"), 0o644); err != nil {
+	if out, err := gitCmd(wt3, "checkout", "--detach", "HEAD").CombinedOutput(); err != nil {
+		t.Fatalf("detach failed: %v\n%s", err, string(out))
+	}
+	if err := os.WriteFile(filepath.Join(wt3, "detached.txt"), []byte("hi"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	for _, args := range [][]string{{"add", "committed.txt"}, {"commit", "-m", "ahead"}} {
-		cmd := exec.Command("git", append([]string{"-C", wt3}, args...)...)
-		if out, err := cmd.CombinedOutput(); err != nil {
+	for _, args := range [][]string{{"add", "detached.txt"}, {"commit", "-m", "detached commit"}} {
+		if out, err := gitCmd(wt3, args...).CombinedOutput(); err != nil {
 			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
 		}
 	}
 	if err := state.Put(&state.Session{
-		Name:           "ahead-wt",
-		Backend:        "headless",
-		CWD:            wt3,
-		WorktreePath:   wt3,
-		WorktreeBranch: br3,
-		WorktreeRepo:   root3,
+		Name:               "detached-wt",
+		Backend:            "headless",
+		CWD:                wt3,
+		WorktreePath:       wt3,
+		WorktreeBranch:     br3,
+		WorktreeRepo:       root3,
+		WorktreeBaseCommit: base3,
 	}); err != nil {
 		t.Fatal(err)
 	}
-	res3, err := KillWithInfo("ahead-wt")
+	res3, err := KillWithInfo("detached-wt")
 	if err != nil {
-		t.Fatalf("KillWithInfo(ahead-wt) failed: %v", err)
+		t.Fatalf("KillWithInfo(detached-wt) failed: %v", err)
 	}
-	if !res3.WorktreeKept || res3.WorktreeRemoved || !strings.Contains(res3.Note, "ahead") {
-		t.Fatalf("expected WorktreeKept with ahead note, got %+v", res3)
+	if !res3.WorktreeKept || res3.WorktreeRemoved || !strings.Contains(res3.Note, "detached") {
+		t.Fatalf("expected detached worktree kept, got %+v", res3)
 	}
 
-	// 4. KillAll cleans up clean worktree via KillWithInfo.
-	wt4, br4, root4, err := setupWorktree(repo, "killall-wt")
-	if err != nil {
-		t.Fatalf("setupWorktree killall failed: %v", err)
-	}
-	if err := state.Put(&state.Session{
-		Name:           "killall-wt",
-		Backend:        "headless",
-		CWD:            wt4,
-		WorktreePath:   wt4,
-		WorktreeBranch: br4,
-		WorktreeRepo:   root4,
-	}); err != nil {
+	// 4. Failed first turn after writing a file MUST preserve the worktree (P0 #01 regression test!).
+	fakeBinDir := t.TempDir()
+	fakePi := filepath.Join(fakeBinDir, "fake-pi")
+	fakeScript := `#!/bin/sh
+echo "agent wrote this" > created_before_crash.txt
+exit 9
+`
+	if err := os.WriteFile(fakePi, []byte(fakeScript), 0o755); err != nil {
 		t.Fatal(err)
 	}
+	cfg := config.DefaultConfig()
+	piCfg := cfg.Brands["pi"]
+	piCfg.Command = fakePi
+	cfg.Brands["pi"] = piCfg
+
+	_, spawnErr := Spawn(cfg, SpawnOpts{
+		Brand:    "pi",
+		Model:    "test-model",
+		Name:     "crash-wt",
+		CWD:      repo,
+		Prompt:   "write file and fail",
+		Backend:  "headless",
+		Worktree: true,
+		Timeout:  15,
+	})
+	if spawnErr == nil {
+		t.Fatalf("expected spawn to fail when fake-pi exits 9")
+	}
+	expectedWT := filepath.Join(filepath.Dir(repo), filepath.Base(repo)+"-relay-crash-wt")
+	if _, err := os.Stat(filepath.Join(expectedWT, "created_before_crash.txt")); err != nil {
+		t.Fatalf("P0 regression: worktree file was lost after failed first turn: %v", err)
+	}
+	// Clean up crash-wt cleanly via KillAll test.
 	killed, err := KillAll()
 	if err != nil {
 		t.Fatalf("KillAll failed: %v", err)
 	}
-	if len(killed) != 1 || killed[0] != "killall-wt" {
-		t.Fatalf("killed = %v, want [killall-wt]", killed)
+	if len(killed) != 1 || killed[0].Name != "crash-wt" || !killed[0].WorktreeKept {
+		t.Fatalf("expected crash-wt kept by KillAll, got %+v", killed)
 	}
-	if _, err := os.Stat(wt4); !os.IsNotExist(err) {
-		t.Fatalf("expected KillAll to remove clean worktree %s", wt4)
+}
+
+func TestSanitizeDisplayText(t *testing.T) {
+	in := "\x1b[2J\x1b[Hhello\x1b]0;title\x07\tworld\nline2"
+	got := SanitizeDisplayText(in)
+	want := "hello\tworld\nline2"
+	if got != want {
+		t.Fatalf("SanitizeDisplayText = %q, want %q", got, want)
 	}
 }

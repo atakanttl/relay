@@ -2,6 +2,7 @@ package backend
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -22,22 +23,15 @@ import (
 const (
 	keyCtrlQ         = 0x11 // Legacy Ctrl+Q
 	keyCtrlBackslash = 0x1c // Native hc attach detach byte
+	maxDetachSeqLen  = 20
 )
 
 // Match Kitty keyboard protocol (CSI u) and xterm modifyOtherKeys encodings for Ctrl+Q or Ctrl+\.
-// Examples from Ghostty / Kitty / iTerm2:
-//   \x1b[113;5u        (Ctrl+q)
-//   \x1b[113;5:1u      (Ctrl+q press with event type)
-//   \x1b[113:81;5u     (Ctrl+q with shifted/base key)
-//   \x1b[81;5u         (Ctrl+Q)
-//   \x1b[92;5u         (Ctrl+\)
-//   \x1b[27;5;113~     (xterm modifyOtherKeys Ctrl+q)
 var detachSeqRe = regexp.MustCompile(
 	`\x1b\[(?:113|81|92)(?::[0-9]*)?;5(?::[0-9]*)?u|\x1b\[27;5;(?:113|81|92)~`,
 )
 
-// findDetachOffset returns the byte index of the first detach trigger (Ctrl+Q or Ctrl+\,
-// in legacy ASCII, Kitty CSI-u, or xterm modifyOtherKeys encoding) in chunk, or -1 if none.
+// findDetachOffset returns the byte index of the first detach trigger in chunk, or -1 if none.
 func findDetachOffset(chunk []byte) int {
 	best := -1
 	if idx := bytes.IndexByte(chunk, keyCtrlQ); idx >= 0 {
@@ -52,6 +46,70 @@ func findDetachOffset(chunk []byte) int {
 	return best
 }
 
+// detachScanner buffers potential partial ESC/CSI detach sequences across Read() boundaries
+// so a split Kitty Ctrl+Q sequence (e.g. "\x1b[11" + "3;5u") is still reliably intercepted.
+type detachScanner struct {
+	pending []byte
+}
+
+// Feed processes incoming stdin bytes. Returns bytes safe to forward immediately and whether detach triggered.
+func (d *detachScanner) Feed(chunk []byte) (forward []byte, detach bool) {
+	data := append(d.pending, chunk...)
+	d.pending = nil
+
+	if idx := findDetachOffset(data); idx >= 0 {
+		return data[:idx], true
+	}
+
+	// Check if data ends with a possible incomplete ESC/CSI prefix of a detach sequence.
+	if hold := trailingPartialEscapeLen(data); hold > 0 {
+		split := len(data) - hold
+		d.pending = append([]byte(nil), data[split:]...)
+		return data[:split], false
+	}
+	return data, false
+}
+
+// Flush returns any buffered non-detach bytes.
+func (d *detachScanner) Flush() []byte {
+	out := d.pending
+	d.pending = nil
+	return out
+}
+
+func trailingPartialEscapeLen(data []byte) int {
+	n := len(data)
+	if n == 0 {
+		return 0
+	}
+	// Find the last ESC within the tail window.
+	start := n - maxDetachSeqLen
+	if start < 0 {
+		start = 0
+	}
+	escIdx := bytes.LastIndexByte(data[start:], 0x1b)
+	if escIdx < 0 {
+		return 0
+	}
+	tail := data[start+escIdx:]
+	if len(tail) == 1 {
+		return 1 // bare ESC
+	}
+	if tail[1] != '[' {
+		return 0
+	}
+	// Inside CSI: parameter bytes are digits, ';', ':'. A final byte (0x40..0x7e) ends the sequence.
+	for i := 2; i < len(tail); i++ {
+		b := tail[i]
+		if (b >= '0' && b <= '9') || b == ';' || b == ':' {
+			continue
+		}
+		// Sequence already terminated or contains unexpected bytes.
+		return 0
+	}
+	return len(tail)
+}
+
 // Attach connects the current terminal to a live hc session (translating Ctrl+Q/Ctrl+\
 // into a clean detach), OR resumes a headless session interactively by its stored SessionID.
 func Attach(cfg *config.Config, name string) error {
@@ -63,6 +121,16 @@ func Attach(cfg *config.Config, name string) error {
 		if sess.TerminalID == "" {
 			return fmt.Errorf("%s has no hc terminal ID to attach", sess.Name)
 		}
+		_, _ = state.UpdateGeneration(sess.Name, sess.Generation, func(s *state.Session) {
+			s.Activity = "attached"
+		})
+		defer func() {
+			_, _ = state.UpdateGeneration(sess.Name, sess.Generation, func(s *state.Session) {
+				if s.Activity == "attached" {
+					s.Activity = "idle"
+				}
+			})
+		}()
 		return AttachTerminal(sess.TerminalID)
 	}
 	return attachHeadless(cfg, sess)
@@ -98,7 +166,10 @@ func buildHeadlessAttachArgs(brandCfg config.BrandConfig, sess *state.Session) (
 		}
 		cfgJSON, _ := json.Marshal(map[string]string{"model": modelSpec})
 		extraEnv = []string{"OPENCODE_CONFIG_CONTENT=" + string(cfgJSON)}
-		args = []string{"--standalone", "--auto", "--session", sess.SessionID}
+		args = []string{"--standalone", "--session", sess.SessionID}
+		if os.Getenv("RELAY_OPENCODE_AUTO") != "0" {
+			args = append(args, "--auto")
+		}
 	default:
 		return "", nil, nil, fmt.Errorf("interactive headless attach is not supported for agent %q", sess.Brand)
 	}
@@ -106,8 +177,11 @@ func buildHeadlessAttachArgs(brandCfg config.BrandConfig, sess *state.Session) (
 }
 
 func attachHeadless(cfg *config.Config, sess *state.Session) error {
+	nextDepth, err := checkAndNextRelayDepth()
+	if err != nil {
+		return err
+	}
 	if cfg == nil {
-		var err error
 		cfg, err = config.Load()
 		if err != nil {
 			return err
@@ -121,24 +195,37 @@ func attachHeadless(cfg *config.Config, sess *state.Session) error {
 	if err != nil {
 		return err
 	}
-	cmd := exec.Command(bin, args...)
-	if sess.CWD != "" {
-		cmd.Dir = sess.CWD
-	}
-	cmd.Stdin = os.Stdin
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-	env := os.Environ()
-	if nextDepth, derr := checkAndNextRelayDepth(); derr == nil && nextDepth > 0 {
-		env = append(env, fmt.Sprintf("RELAY_DEPTH=%d", nextDepth))
-	}
-	env = append(env, extraEnv...)
-	cmd.Env = env
-	return cmd.Run()
+
+	return state.WithSessionLock(context.Background(), sess.Name, func() error {
+		_, _ = state.UpdateGeneration(sess.Name, sess.Generation, func(s *state.Session) {
+			s.Activity = "attached"
+		})
+		defer func() {
+			_, _ = state.UpdateGeneration(sess.Name, sess.Generation, func(s *state.Session) {
+				if s.Activity == "attached" {
+					s.Activity = "idle"
+				}
+			})
+		}()
+
+		cmd := exec.Command(bin, args...)
+		if sess.CWD != "" {
+			cmd.Dir = sess.CWD
+		}
+		cmd.Stdin = os.Stdin
+		cmd.Stdout = os.Stdout
+		cmd.Stderr = os.Stderr
+		// Derive env after cmd.Dir so PWD matches cwd, and strip inherited git overrides.
+		env := cleanGitEnv(cmd.Environ())
+		env = append(env, relayDepthEnvArgs(nextDepth)...)
+		env = append(env, extraEnv...)
+		cmd.Env = env
+		return cmd.Run()
+	})
 }
 
 // AttachTerminal proxies `hc attach <termID>` through a local PTY so Ctrl+Q detaches cleanly
-// on any keyboard layout and terminal protocol (including Ghostty's Kitty keyboard protocol).
+// on any keyboard layout and terminal protocol (including split Kitty keyboard sequences).
 func AttachTerminal(termID string) error {
 	if _, err := exec.LookPath("hc"); err != nil {
 		return fmt.Errorf("hc binary not found in PATH")
@@ -151,7 +238,6 @@ func AttachTerminal(termID string) error {
 	}
 	defer func() { _ = ptmx.Close() }()
 
-	// Forward terminal window resizes to the PTY.
 	winch := make(chan os.Signal, 1)
 	signal.Notify(winch, syscall.SIGWINCH)
 	go func() {
@@ -165,7 +251,6 @@ func AttachTerminal(termID string) error {
 		close(winch)
 	}()
 
-	// Put local stdin into raw mode (also disables IXON so Ctrl+Q arrives cleanly).
 	fd := os.Stdin.Fd()
 	if term.IsTerminal(fd) {
 		oldState, err := term.MakeRaw(fd)
@@ -173,39 +258,35 @@ func AttachTerminal(termID string) error {
 			return fmt.Errorf("make raw terminal: %w", err)
 		}
 		defer func() {
-			// Ensure Kitty keyboard mode & bracketed paste are popped cleanly before returning to TUI.
 			_, _ = os.Stdout.WriteString("\x1b[<u\x1b[?2004l")
 			_ = term.Restore(fd, oldState)
 		}()
 	}
 
-	// Copy PTY output to stdout until hc attach exits.
 	outDone := make(chan struct{})
 	go func() {
 		_, _ = io.Copy(os.Stdout, ptmx)
 		close(outDone)
 	}()
 
-	// Copy stdin to PTY, intercepting Ctrl+Q / Ctrl+\ in legacy or Kitty/CSI-u format.
 	inStop := make(chan struct{})
 	go func() {
+		var scanner detachScanner
 		buf := make([]byte, 256)
 		for {
 			n, rerr := os.Stdin.Read(buf)
 			if n > 0 {
-				chunk := buf[:n]
-				if detachIdx := findDetachOffset(chunk); detachIdx >= 0 {
-					if detachIdx > 0 {
-						_, _ = ptmx.Write(chunk[:detachIdx])
+				forward, detach := scanner.Feed(buf[:n])
+				if len(forward) > 0 {
+					if _, werr := ptmx.Write(forward); werr != nil {
+						return
 					}
-					// Send both native Ctrl+\ and SIGTERM to hc attach (exits 0 while keeping session live).
+				}
+				if detach {
 					_, _ = ptmx.Write([]byte{keyCtrlBackslash})
 					if cmd.Process != nil {
 						_ = cmd.Process.Signal(syscall.SIGTERM)
 					}
-					return
-				}
-				if _, werr := ptmx.Write(chunk); werr != nil {
 					return
 				}
 			}

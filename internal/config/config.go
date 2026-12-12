@@ -241,8 +241,28 @@ func Load() (*Config, error) {
 		}
 	}
 	for k, b := range cfg.Brands {
+		if b.Command == "" {
+			if def, ok := defaults.Brands[k]; ok {
+				b.Command = def.Command
+			}
+		}
 		if b.Aliases == nil {
 			b.Aliases = map[string]string{}
+		} else {
+			// Normalize alias keys to lowercase for deterministic lookups.
+			norm := make(map[string]string, len(b.Aliases))
+			keys := make([]string, 0, len(b.Aliases))
+			for ak := range b.Aliases {
+				keys = append(keys, ak)
+			}
+			sort.Strings(keys)
+			for _, ak := range keys {
+				lk := strings.ToLower(strings.TrimSpace(ak))
+				if lk != "" {
+					norm[lk] = b.Aliases[ak]
+				}
+			}
+			b.Aliases = norm
 		}
 		if b.ModelEfforts == nil {
 			b.ModelEfforts = map[string]string{}
@@ -267,27 +287,11 @@ func Load() (*Config, error) {
 	return &cfg, nil
 }
 
-// Save writes config atomically under an exclusive flock with 0700/0600 permissions.
-func Save(cfg *Config) error {
-	p, err := Path()
-	if err != nil {
-		return err
-	}
+func saveUnlocked(p string, cfg *Config) error {
 	dir := filepath.Dir(p)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	lockPath := filepath.Join(dir, "config.lock")
-	lf, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = lf.Close() }()
-	if err := syscall.Flock(int(lf.Fd()), syscall.LOCK_EX); err != nil {
-		return err
-	}
-	defer func() { _ = syscall.Flock(int(lf.Fd()), syscall.LOCK_UN) }()
-
 	data, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
 		return err
@@ -319,6 +323,56 @@ func Save(cfg *Config) error {
 	return nil
 }
 
+func withConfigLock(fn func(p string) error) error {
+	p, err := Path()
+	if err != nil {
+		return err
+	}
+	dir := filepath.Dir(p)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	lockPath := filepath.Join(dir, "config.lock")
+	lf, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = lf.Close() }()
+	if err := syscall.Flock(int(lf.Fd()), syscall.LOCK_EX); err != nil {
+		return err
+	}
+	defer func() { _ = syscall.Flock(int(lf.Fd()), syscall.LOCK_UN) }()
+	return fn(p)
+}
+
+// Save writes config atomically under an exclusive flock with 0700/0600 permissions.
+func Save(cfg *Config) error {
+	return withConfigLock(func(p string) error {
+		return saveUnlocked(p, cfg)
+	})
+}
+
+// Update performs an atomic locked load-modify-save transaction on config.json
+// so concurrent edits (e.g. `relay sync` + `relay effort`) never overwrite each other.
+func Update(fn func(cfg *Config) error) (*Config, error) {
+	var committed *Config
+	err := withConfigLock(func(p string) error {
+		cfg, err := Load()
+		if err != nil {
+			return err
+		}
+		if err := fn(cfg); err != nil {
+			return err
+		}
+		if err := saveUnlocked(p, cfg); err != nil {
+			return err
+		}
+		committed = cfg
+		return nil
+	})
+	return committed, err
+}
+
 // NormalizeBrand maps user-facing brand names to canonical keys.
 func NormalizeBrand(raw string) (string, error) {
 	s := strings.ToLower(strings.TrimSpace(raw))
@@ -346,18 +400,19 @@ func (c *Config) ResolveModel(brand, requested string) (string, error) {
 	}
 	req := strings.TrimSpace(requested)
 	if req == "" {
+		if strings.TrimSpace(b.Default) == "" {
+			return "", fmt.Errorf("agent %q has no default model configured (pass -m <model> or set a default in `relay`)", brand)
+		}
 		return b.Default, nil
 	}
 	low := strings.ToLower(req)
-	for alias, target := range b.Aliases {
-		if strings.ToLower(alias) == low {
-			return target, nil
-		}
+	if target, ok := b.Aliases[low]; ok {
+		return target, nil
 	}
 	return req, nil
 }
 
-// SupportedEfforts returns the supported effort levels for a given brand and model.
+// SupportedEfforts returns the supported effort levels for a given agent and model.
 // If the model was explicitly synced with an empty slice, it returns nil (no effort supported).
 func (c *Config) SupportedEfforts(brand, model string) []string {
 	b, ok := c.Brands[brand]
@@ -370,10 +425,31 @@ func (c *Config) SupportedEfforts(brand, model string) []string {
 	return b.EffortLevels
 }
 
+// ValidateEffort checks whether an explicit effort level is valid for brand+model.
+func (c *Config) ValidateEffort(brand, model, effort string) (string, error) {
+	req := strings.TrimSpace(effort)
+	if req == "" {
+		return "", nil
+	}
+	supported := c.SupportedEfforts(brand, model)
+	if len(supported) == 0 {
+		return "", fmt.Errorf("%s/%s does not support effort levels", brand, model)
+	}
+	for _, s := range supported {
+		if strings.EqualFold(s, req) {
+			return s, nil
+		}
+	}
+	return "", fmt.Errorf("invalid effort %q for %s/%s (supported: %s)", effort, brand, model, strings.Join(supported, ", "))
+}
+
 // ResolveEffort returns the effective effort level for a brand+model given an optional explicit override.
-// Efforts are strictly per-model (no brand-wide bleed across models).
+// Saved efforts that are no longer supported after a sync are ignored; invalid explicit overrides are rejected by ValidateEffort.
 func (c *Config) ResolveEffort(brand, model, requested string) string {
 	if req := strings.TrimSpace(requested); req != "" {
+		if valid, err := c.ValidateEffort(brand, model, req); err == nil {
+			return valid
+		}
 		return req
 	}
 	b, ok := c.Brands[brand]
@@ -384,8 +460,12 @@ func (c *Config) ResolveEffort(brand, model, requested string) string {
 	if len(supported) == 0 {
 		return ""
 	}
-	if eff, ok := b.ModelEfforts[model]; ok {
-		return eff
+	if eff, ok := b.ModelEfforts[model]; ok && eff != "" {
+		for _, s := range supported {
+			if strings.EqualFold(s, eff) {
+				return s
+			}
+		}
 	}
 	return ""
 }

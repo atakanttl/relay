@@ -6,11 +6,21 @@ import (
 	"testing"
 )
 
-func TestFetchCodexModels(t *testing.T) {
+func isolateSyncEnv(t *testing.T) string {
+	t.Helper()
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "config"))
+	t.Setenv("XDG_STATE_HOME", filepath.Join(home, "state"))
+	t.Setenv("CODEX_HOME", filepath.Join(home, ".codex"))
+	t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(home, ".claude"))
+	return home
+}
+
+func TestFetchCodexModels(t *testing.T) {
+	home := isolateSyncEnv(t)
 	codexDir := filepath.Join(home, ".codex")
-	if err := os.MkdirAll(codexDir, 0o755); err != nil {
+	if err := os.MkdirAll(codexDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	cache := `{
@@ -19,7 +29,7 @@ func TestFetchCodexModels(t *testing.T) {
 			{"slug": "gpt-6-luna", "supported_reasoning_levels": ["low", "medium"]}
 		]
 	}`
-	if err := os.WriteFile(filepath.Join(codexDir, "models_cache.json"), []byte(cache), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(codexDir, "models_cache.json"), []byte(cache), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -39,10 +49,9 @@ func TestFetchCodexModels(t *testing.T) {
 }
 
 func TestFetchClaudeModels(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
+	home := isolateSyncEnv(t)
 	catDir := filepath.Join(home, ".claude", "cache", "model-catalog")
-	if err := os.MkdirAll(catDir, 0o755); err != nil {
+	if err := os.MkdirAll(catDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	catalog := `{
@@ -55,7 +64,7 @@ func TestFetchClaudeModels(t *testing.T) {
 			}
 		}
 	}`
-	if err := os.WriteFile(filepath.Join(catDir, "abc-cc.json"), []byte(catalog), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(catDir, "abc-cc.json"), []byte(catalog), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -69,7 +78,8 @@ func TestFetchClaudeModels(t *testing.T) {
 	if len(levels["claude-opus-5-5"]) != 3 || levels["claude-opus-5-5"][2] != "max" {
 		t.Fatalf("unexpected opus levels: %v", levels["claude-opus-5-5"])
 	}
-	if len(levels["claude-haiku-4-5-20251001"]) != 0 {
-		t.Fatalf("expected no effort levels for legacy haiku, got %v", levels["claude-haiku-4-5-20251001"])
+	lvls, exists := levels["claude-haiku-4-5-20251001"]
+	if !exists || len(lvls) != 0 {
+		t.Fatalf("expected explicit empty slice for legacy haiku, got exists=%v lvls=%v", exists, lvls)
 	}
 }
