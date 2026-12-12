@@ -604,7 +604,15 @@ func (m Model) View() string {
 	if m.activeTab == tabModels {
 		b.WriteString(helpStyle.Render("↑/↓ move · ←/→ pane · enter default · e effort · m model · a alias · d del · s sync · tab sessions · q quit"))
 	} else {
-		b.WriteString(helpStyle.Render("↑/↓ move · a attach (detach: ctrl+q) · x kill · p prune · K kill all · r refresh · tab models · q quit"))
+		attachHint := "a attach"
+		if len(m.sessions) > 0 && m.sessionIdx < len(m.sessions) {
+			if m.sessions[m.sessionIdx].Backend == "hc" {
+				attachHint = "a attach (detach: ctrl+q)"
+			} else {
+				attachHint = "a attach (exit: ctrl+d)"
+			}
+		}
+		b.WriteString(helpStyle.Render("↑/↓ move · " + attachHint + " · x kill · p prune · K kill all · r refresh · tab models · q quit"))
 	}
 
 	return b.String()
