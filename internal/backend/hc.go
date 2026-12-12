@@ -343,9 +343,18 @@ func extractLatestReply(brand, screen, prompt string) string {
 	// 2. Cut off trailing TUI chrome (composer box, dividers, status footers).
 	var kept []string
 	for _, line := range tail {
+		if brand == "opencode" {
+			line = stripOpenCodeSidebar(line)
+		}
 		t := strings.TrimSpace(line)
 		if isFooterBoundary(brand, t) {
 			break
+		}
+		if brand == "opencode" && (t == "┃" || t == "") && len(kept) == 0 {
+			continue
+		}
+		if brand == "claude" && len(kept) == 0 && strings.HasPrefix(t, "⏺ ") {
+			line = strings.TrimPrefix(t, "⏺ ")
 		}
 		kept = append(kept, strings.TrimRight(line, " \t\r"))
 	}
@@ -356,6 +365,23 @@ func extractLatestReply(brand, screen, prompt string) string {
 		return screen
 	}
 	return res
+}
+
+// stripOpenCodeSidebar removes OpenCode's right-hand sidebar text separated by wide whitespace.
+func stripOpenCodeSidebar(line string) string {
+	// Lines that are purely far-right sidebar content (40+ leading spaces).
+	trimmedLeft := strings.TrimLeft(line, " ")
+	if len(line)-len(trimmedLeft) >= 40 {
+		return ""
+	}
+	// Strip right-hand column after 12+ consecutive spaces.
+	if idx := strings.Index(line, "            "); idx >= 0 {
+		// Only strip if there's non-space content before the gap (avoid nuking indentation).
+		if strings.TrimSpace(line[:idx]) != "" {
+			return strings.TrimRight(line[:idx], " \t\r")
+		}
+	}
+	return line
 }
 
 func isFooterBoundary(brand, trimmed string) bool {
@@ -376,7 +402,10 @@ func isFooterBoundary(brand, trimmed string) bool {
 			return true
 		}
 	case "claude":
-		if strings.HasPrefix(trimmed, "❯") || strings.Contains(low, "? for shortcuts") {
+		if strings.HasPrefix(trimmed, "❯") ||
+			strings.Contains(low, "? for shortcuts") ||
+			strings.Contains(low, "· /effort") ||
+			isClaudeElapsedLine(trimmed) {
 			return true
 		}
 	case "agy":
@@ -384,7 +413,24 @@ func isFooterBoundary(brand, trimmed string) bool {
 			return true
 		}
 	case "opencode":
-		if strings.Contains(low, "ctrl+p commands") || strings.Contains(low, "tab switch") {
+		if strings.HasPrefix(trimmed, "╹▀") ||
+			strings.Contains(low, "tok/s") ||
+			strings.Contains(low, "ttft") ||
+			strings.HasPrefix(trimmed, "Build · ") ||
+			strings.HasPrefix(trimmed, "Plan · ") ||
+			strings.HasPrefix(trimmed, "┃  Build ") ||
+			strings.HasPrefix(trimmed, "┃  Plan ") ||
+			strings.Contains(low, "ctrl+p commands") ||
+			strings.Contains(low, "tab switch") {
+			return true
+		}
+	}
+	return false
+}
+
+func isClaudeElapsedLine(trimmed string) bool {
+	for _, prefix := range []string{"✻ ", "✶ ", "✳ ", "✽ ", "✢ ", "· "} {
+		if strings.HasPrefix(trimmed, prefix) && strings.Contains(trimmed, " for ") {
 			return true
 		}
 	}

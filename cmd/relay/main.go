@@ -170,6 +170,17 @@ func cmdSpawn(cfg *config.Config, args []string) error {
 		return printJSON(res)
 	}
 	printTurnResult(res)
+	if st, stErr := state.Load(); stErr == nil {
+		otherAlive := 0
+		for _, s := range st.Sessions {
+			if s.Name != res.Session.Name && s.Status != "exited" {
+				otherAlive++
+			}
+		}
+		if otherAlive >= 3 {
+			fmt.Fprintf(os.Stderr, "relay: note: %d other session(s) still alive — run `relay ls` or `relay prune --stale 1h`\n", otherAlive)
+		}
+	}
 	return nil
 }
 
@@ -419,6 +430,9 @@ func cmdList(args []string) error {
 		if stats := formatSessionStats(s); stats != "" {
 			parts = append(parts, stats)
 		}
+		if idle := formatIdleAge(s); idle != "" {
+			parts = append(parts, idle)
+		}
 		if s.WorktreeBranch != "" {
 			parts = append(parts, "wt:"+s.WorktreeBranch)
 		}
@@ -427,16 +441,47 @@ func cmdList(args []string) error {
 	return nil
 }
 
+func formatIdleAge(s *state.Session) string {
+	if s == nil {
+		return ""
+	}
+	ref := s.LastTurnAt
+	if ref.IsZero() {
+		ref = s.CreatedAt
+	}
+	if ref.IsZero() {
+		return ""
+	}
+	d := time.Since(ref)
+	if d < time.Minute {
+		return ""
+	}
+	if d < time.Hour {
+		return fmt.Sprintf("idle:%dm", int(d.Minutes()))
+	}
+	return fmt.Sprintf("idle:%dh", int(d.Hours()))
+}
+
 func cmdPrune(args []string) error {
 	fs := flag.NewFlagSet("prune", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
+	staleFlag := fs.String("stale", "", "Also kill and prune sessions idle for at least this duration (e.g. 30m, 2h)")
 	jsonFlag := fs.Bool("json", false, "Output JSON")
 
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 
-	pruned, err := backend.Prune()
+	var maxIdle time.Duration
+	if strings.TrimSpace(*staleFlag) != "" {
+		d, err := time.ParseDuration(strings.TrimSpace(*staleFlag))
+		if err != nil {
+			return fmt.Errorf("invalid --stale duration %q (examples: 30m, 2h): %w", *staleFlag, err)
+		}
+		maxIdle = d
+	}
+
+	pruned, err := backend.PruneOlderThan(maxIdle)
 	if err != nil {
 		return err
 	}
@@ -444,10 +489,14 @@ func cmdPrune(args []string) error {
 		return printJSON(map[string]any{"pruned": pruned})
 	}
 	if len(pruned) == 0 {
-		fmt.Println("No exited sessions to prune.")
+		if maxIdle > 0 {
+			fmt.Printf("No exited or stale (>= %s) sessions to prune.\n", maxIdle)
+		} else {
+			fmt.Println("No exited sessions to prune.")
+		}
 		return nil
 	}
-	fmt.Printf("Pruned %d exited session(s):\n", len(pruned))
+	fmt.Printf("Pruned %d session(s):\n", len(pruned))
 	for _, name := range pruned {
 		fmt.Printf("  - %s\n", name)
 	}
@@ -542,6 +591,8 @@ func cmdKillAll(args []string) error {
 func cmdModels(cfg *config.Config, args []string) error {
 	fs := flag.NewFlagSet("models", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
+	allFlag := fs.Bool("all", false, "Show every synced model (default: active defaults, efforts, and aliases only)")
+	fs.BoolVar(allFlag, "a", false, "Show every synced model")
 	jsonFlag := fs.Bool("json", false, "Output JSON")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -551,9 +602,22 @@ func cmdModels(cfg *config.Config, args []string) error {
 	}
 	for _, k := range cfg.OrderedBrands() {
 		b := cfg.Brands[k]
-		fmt.Printf("%s (%s) — default: %s\n", k, b.DisplayName, b.Default)
-		if lvls := cfg.SupportedEfforts(k, b.Default); len(lvls) > 0 {
-			fmt.Printf("  efforts (%s): %s\n", b.Default, strings.Join(lvls, ", "))
+		effort := ""
+		if eff := cfg.ResolveEffort(k, b.Default, ""); eff != "" {
+			effort = fmt.Sprintf(" [effort:%s]", eff)
+		}
+		fmt.Printf("%-10s %s%s\n", k, b.Default, effort)
+		if len(b.Aliases) > 0 {
+			akeys := make([]string, 0, len(b.Aliases))
+			for a := range b.Aliases {
+				akeys = append(akeys, a)
+			}
+			sort.Strings(akeys)
+			pairs := make([]string, 0, len(akeys))
+			for _, a := range akeys {
+				pairs = append(pairs, fmt.Sprintf("%s→%s", a, b.Aliases[a]))
+			}
+			fmt.Printf("           aliases: %s\n", strings.Join(pairs, ", "))
 		}
 		if len(b.ModelEfforts) > 0 {
 			var effPairs []string
@@ -561,18 +625,20 @@ func cmdModels(cfg *config.Config, args []string) error {
 				effPairs = append(effPairs, mdl+"="+eff)
 			}
 			sort.Strings(effPairs)
-			fmt.Printf("  per-model efforts: %s\n", strings.Join(effPairs, ", "))
+			fmt.Printf("           efforts: %s\n", strings.Join(effPairs, ", "))
 		}
-		for _, m := range b.Models {
-			marker := "  "
-			if m == b.Default {
-				marker = "* "
-			}
-			eff := cfg.ResolveEffort(k, m, "")
-			if eff != "" {
-				fmt.Printf("  %s%s [effort:%s]\n", marker, m, eff)
-			} else {
-				fmt.Printf("  %s%s\n", marker, m)
+		if *allFlag {
+			for _, m := range b.Models {
+				marker := "  "
+				if m == b.Default {
+					marker = "* "
+				}
+				eff := cfg.ResolveEffort(k, m, "")
+				if eff != "" {
+					fmt.Printf("           %s%s [effort:%s]\n", marker, m, eff)
+				} else {
+					fmt.Printf("           %s%s\n", marker, m)
+				}
 			}
 		}
 	}

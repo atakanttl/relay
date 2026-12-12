@@ -593,9 +593,9 @@ func (m Model) View() string {
 
 	b.WriteString("\n")
 	if m.activeTab == tabModels {
-		b.WriteString(helpStyle.Render("↑/↓ move · ←/→ pane · enter set default · e model effort · m add model · a add alias · d delete · s sync · tab sessions · q quit"))
+		b.WriteString(helpStyle.Render("↑/↓ move · ←/→ pane · enter default · e effort · m model · a alias · d del · s sync · tab sessions · q quit"))
 	} else {
-		b.WriteString(helpStyle.Render("↑/↓ move · a attach · x kill selected · p prune · K kill all · r refresh · tab models · q quit"))
+		b.WriteString(helpStyle.Render("↑/↓ move · a attach (detach: ctrl+\\ or ctrl+4) · x kill · p prune · K kill all · r refresh · tab models · q quit"))
 	}
 
 	return b.String()
@@ -604,16 +604,38 @@ func (m Model) View() string {
 func (m Model) viewModels() string {
 	leftWidth := 34
 	rightWidth := 56
-	if m.width > 100 {
-		rightWidth = m.width - leftWidth - 10
-		if rightWidth > 80 {
-			rightWidth = 80
+	if m.width > 0 {
+		if m.width < 96 {
+			leftWidth = 28
+			rightWidth = m.width - leftWidth - 7
+			if rightWidth < 30 {
+				rightWidth = 30
+			}
+		} else {
+			rightWidth = m.width - leftWidth - 10
+			if rightWidth > 80 {
+				rightWidth = 80
+			}
+		}
+	}
+
+	// Keep the top header + tabs always visible even in small terminals.
+	// Overhead: header(2) + status(1) + help(2) + box border/padding(4) = 9 lines.
+	compact := m.height > 0 && m.height < 26
+	innerHeight := 16
+	if m.height > 0 {
+		innerHeight = m.height - 9
+		if innerHeight < 5 {
+			innerHeight = 5
 		}
 	}
 
 	// Left pane: brands
 	var left strings.Builder
-	left.WriteString(accentStyle.Render("BRANDS") + "\n\n")
+	left.WriteString(accentStyle.Render("BRANDS") + "\n")
+	if !compact {
+		left.WriteString("\n")
+	}
 	for i, key := range m.brands {
 		br := m.cfg.Brands[key]
 		cursor := "  "
@@ -626,8 +648,12 @@ func (m Model) viewModels() string {
 		if eff := m.cfg.ResolveEffort(key, br.Default, ""); eff != "" {
 			effort = dimStyle.Render(" [" + eff + "]")
 		}
-		left.WriteString(fmt.Sprintf("%s%s%s\n", cursor, name, effort))
-		left.WriteString(fmt.Sprintf("  %s\n\n", dimStyle.Render(br.Default)))
+		if compact {
+			left.WriteString(fmt.Sprintf("%s%s%s\n", cursor, name, effort))
+		} else {
+			left.WriteString(fmt.Sprintf("%s%s%s\n", cursor, name, effort))
+			left.WriteString(fmt.Sprintf("  %s\n\n", dimStyle.Render(br.Default)))
+		}
 	}
 
 	// Right pane: models + aliases
@@ -635,7 +661,9 @@ func (m Model) viewModels() string {
 	key := m.currentBrandKey()
 	br := m.cfg.Brands[key]
 	right.WriteString(accentStyle.Render(strings.ToUpper(br.DisplayName)) + "\n")
-	right.WriteString(dimStyle.Render("cmd: "+br.Command) + "\n")
+	if !compact {
+		right.WriteString(dimStyle.Render("cmd: "+br.Command) + "\n")
+	}
 
 	items := m.currentBrandItems()
 	activeModel := br.Default
@@ -643,16 +671,25 @@ func (m Model) viewModels() string {
 		activeModel = items[m.itemIdx].value
 	}
 	if lvls := m.cfg.SupportedEfforts(key, activeModel); len(lvls) > 0 {
-		right.WriteString(dimStyle.Render("efforts ("+activeModel+"): "+strings.Join(lvls, " · ")) + "\n\n")
+		right.WriteString(dimStyle.Render("efforts: "+strings.Join(lvls, " · ")) + "\n")
 	} else {
-		right.WriteString(dimStyle.Render("efforts ("+activeModel+"): none") + "\n\n")
+		right.WriteString(dimStyle.Render("efforts: none") + "\n")
 	}
-	maxVisible := 18
-	if m.height > 16 {
-		maxVisible = m.height - 14
-		if maxVisible < 8 {
-			maxVisible = 8
-		}
+	if !compact {
+		right.WriteString("\n")
+	}
+
+	// Reserve lines for right-pane headers + optional ↑/↓ indicators + Models/Aliases labels.
+	headerLines := 4
+	if !compact {
+		headerLines = 6
+	}
+	maxVisible := innerHeight - headerLines
+	if maxVisible < 3 {
+		maxVisible = 3
+	}
+	if maxVisible > 18 {
+		maxVisible = 18
 	}
 	start := 0
 	if m.focusPane == paneItems && m.itemIdx >= maxVisible {
@@ -717,12 +754,12 @@ func (m Model) viewModels() string {
 		right.WriteString(dimStyle.Render(fmt.Sprintf("  ↓ %d more below\n", len(items)-end)))
 	}
 
-	lStyle := boxStyle.Width(leftWidth)
-	rStyle := boxStyle.Width(rightWidth)
+	lStyle := boxStyle.Width(leftWidth).MaxHeight(innerHeight + 4)
+	rStyle := boxStyle.Width(rightWidth).MaxHeight(innerHeight + 4)
 	if m.focusPane == paneBrands {
-		lStyle = focusedBoxStyle.Width(leftWidth)
+		lStyle = focusedBoxStyle.Width(leftWidth).MaxHeight(innerHeight + 4)
 	} else {
-		rStyle = focusedBoxStyle.Width(rightWidth)
+		rStyle = focusedBoxStyle.Width(rightWidth).MaxHeight(innerHeight + 4)
 	}
 
 	return lipgloss.JoinHorizontal(lipgloss.Top, lStyle.Render(left.String()), " ", rStyle.Render(right.String()))

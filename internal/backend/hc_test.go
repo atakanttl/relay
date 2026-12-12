@@ -76,3 +76,41 @@ func TestParsePiFooterStats(t *testing.T) {
 		t.Fatalf("expected ok=false when footer absent")
 	}
 }
+
+func TestExtractLatestReplyClaude(t *testing.T) {
+	screen := ` ▐▛███▛█   Claude Code v2.1.346
+▝▜██████▀  Haiku 5.5 · Claude Pro
+
+❯ <hc from="t1d1">Say "ok" and nothing else.</hc>
+
+⏺ ok
+
+✻ Sautéed for 1s · done 5:24 PM
+
+                                          ◐ medium · /effort
+──────────────────────────────────────────────────────────────────────
+❯`
+
+	got := extractLatestReply("claude", screen, `Say "ok" and nothing else.`)
+	if got != "ok" {
+		t.Fatalf("got %q, want %q", got, "ok")
+	}
+}
+
+func TestExtractLatestReplyOpenCode(t *testing.T) {
+	screen := `  ┃  <hc from="t1d1">Say "ok" and nothing else.</hc>
+  ┃                                                                                                                                                             Context
+                                                                                                                                                                8,479 tokens
+     ok                                                                                                                                                         1% used
+
+     Build · DeepSeek V4.1 Flash 1017 · 2.0s · 30.9 tok/s · 1.9s ttft
+
+  ┃
+  ┃  Build auto · DeepSeek V4.1 Flash 1017 OpenCode Go
+  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀`
+
+	got := extractLatestReply("opencode", screen, `Say "ok" and nothing else.`)
+	if got != "ok" {
+		t.Fatalf("got %q, want %q", got, "ok")
+	}
+}

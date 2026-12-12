@@ -129,7 +129,7 @@ func runHeadlessTurn(brandCfg config.BrandConfig, brand, model, effort, cwd, res
 			if effort != "" {
 				args = append(args, "-c", fmt.Sprintf("model_reasoning_effort=%q", effort))
 			}
-			args = append(args, "--approve-for-me", "--skip-git-repo-check", resumeID, prompt)
+			args = append(args, "--skip-git-repo-check", resumeID, prompt)
 		}
 
 	case "claude":

@@ -114,6 +114,12 @@ func Reconcile() ([]*state.Session, error) {
 
 // Prune reconciles sessions and removes all exited sessions from state, returning their names.
 func Prune() ([]string, error) {
+	return PruneOlderThan(0)
+}
+
+// PruneOlderThan removes all exited sessions, plus (if maxIdle > 0) any live sessions
+// idle longer than maxIdle (killing them cleanly first).
+func PruneOlderThan(maxIdle time.Duration) ([]string, error) {
 	if _, err := Reconcile(); err != nil {
 		return nil, err
 	}
@@ -121,16 +127,45 @@ func Prune() ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	var pruned []string
+	now := time.Now()
+	var toRemove []*state.Session
 	for _, sess := range st.List() {
 		if sess.Status == "exited" {
-			pruned = append(pruned, sess.Name)
+			toRemove = append(toRemove, sess)
+			continue
+		}
+		if maxIdle > 0 {
+			last := sess.LastTurnAt
+			if last.IsZero() {
+				last = sess.CreatedAt
+			}
+			if !last.IsZero() && now.Sub(last) >= maxIdle {
+				toRemove = append(toRemove, sess)
+			}
+		}
+	}
+	var pruned []string
+	for _, sess := range toRemove {
+		if sess.Status == "exited" {
 			delete(st.Sessions, sess.Name)
+			pruned = append(pruned, sess.Name)
+		} else {
+			if _, err := KillWithInfo(sess.Name); err == nil {
+				delete(st.Sessions, sess.Name)
+				pruned = append(pruned, sess.Name)
+			}
 		}
 	}
 	if len(pruned) > 0 {
-		if err := state.Save(st); err != nil {
-			return nil, err
+		// Re-load if KillWithInfo modified state, then ensure exited ones are deleted.
+		fresh, err := state.Load()
+		if err == nil {
+			for _, name := range pruned {
+				delete(fresh.Sessions, name)
+			}
+			if err := state.Save(fresh); err != nil {
+				return pruned, err
+			}
 		}
 	}
 	return pruned, nil
@@ -307,6 +342,9 @@ func setupWorktree(cwd, name string) (wtPath, wtBranch, repoRoot string, err err
 	if repoRoot == "" {
 		return "", "", "", fmt.Errorf("--worktree could not determine git repo root for %s", cwd)
 	}
+	if headOut, headErr := exec.Command("git", "-C", repoRoot, "rev-parse", "--verify", "HEAD").CombinedOutput(); headErr != nil {
+		return "", "", "", fmt.Errorf("--worktree requires at least one commit in %s (make an initial git commit first): %s", repoRoot, strings.TrimSpace(string(headOut)))
+	}
 
 	wtPath = filepath.Join(filepath.Dir(repoRoot), filepath.Base(repoRoot)+"-relay-"+name)
 	wtBranch = "relay/" + name
@@ -366,15 +404,25 @@ func KillWithInfo(name string) (*KillResult, error) {
 	var commitsAhead int
 	var revErr error
 	if repoRoot != "" {
-		revOut, err := exec.Command("git", "-C", repoRoot, "rev-list", "--count", "HEAD.."+branch).CombinedOutput()
-		if err != nil {
-			revErr = err
-		} else {
-			n, parseErr := strconv.Atoi(strings.TrimSpace(string(revOut)))
-			if parseErr != nil {
-				revErr = parseErr
+		// Check if HEAD exists (handles legacy unborn worktrees gracefully).
+		if err := exec.Command("git", "-C", repoRoot, "rev-parse", "--verify", "HEAD").Run(); err != nil {
+			// Unborn repo: if the worktree branch also has no commits, 0 commits ahead.
+			if bErr := exec.Command("git", "-C", repoRoot, "rev-parse", "--verify", branch).Run(); bErr != nil {
+				commitsAhead = 0
 			} else {
-				commitsAhead = n
+				commitsAhead = 1
+			}
+		} else {
+			revOut, err := exec.Command("git", "-C", repoRoot, "rev-list", "--count", "HEAD.."+branch).CombinedOutput()
+			if err != nil {
+				revErr = err
+			} else {
+				n, parseErr := strconv.Atoi(strings.TrimSpace(string(revOut)))
+				if parseErr != nil {
+					revErr = parseErr
+				} else {
+					commitsAhead = n
+				}
 			}
 		}
 	}
