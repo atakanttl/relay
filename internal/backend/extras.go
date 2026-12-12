@@ -192,17 +192,29 @@ func parseHCWaitAnyTargets(raw []byte) []string {
 		return nil
 	}
 
+	parentID := strings.TrimSpace(os.Getenv("HC_TERMINAL_ID"))
 	seen := make(map[string]bool)
 	var targets []string
 	add := func(s string) {
 		s = strings.TrimSpace(s)
-		if s != "" && !seen[s] {
-			seen[s] = true
-			targets = append(targets, s)
+		if s == "" || (parentID != "" && s == parentID) || seen[s] {
+			return
 		}
+		seen[s] = true
+		targets = append(targets, s)
 	}
 
-	extractFromMap := func(m map[string]any) {
+	extractFromMap := func(m map[string]any, isChild bool) {
+		if isChild {
+			if endedVal, hasEnded := m["ended"]; hasEnded {
+				if ended, ok := endedVal.(bool); !ok || !ended {
+					return
+				}
+			}
+			if reason, ok := m["reason"].(string); ok && strings.EqualFold(reason, "exit") {
+				return
+			}
+		}
 		for _, k := range []string{"terminal", "address", "terminal_id", "name", "child", "winner"} {
 			switch v := m[k].(type) {
 			case string:
@@ -218,12 +230,12 @@ func parseHCWaitAnyTargets(raw []byte) []string {
 		}
 	}
 
-	extractFromMap(obj)
-	for _, listKey := range []string{"terminals", "children", "events"} {
+	extractFromMap(obj, false)
+	for _, listKey := range []string{"children", "terminals", "events"} {
 		if arr, ok := obj[listKey].([]any); ok {
 			for _, item := range arr {
 				if m, ok := item.(map[string]any); ok {
-					extractFromMap(m)
+					extractFromMap(m, true)
 				}
 			}
 		}
@@ -259,13 +271,10 @@ func WaitAny(cfg *config.Config, timeout int) ([]*TurnResult, error) {
 	var results []*TurnResult
 	now := time.Now()
 	for _, sess := range st.List() {
-		if sess.Backend != "hc" || sess.TerminalID == "" {
+		if sess.Backend != "hc" || sess.Status == "exited" || sess.TerminalID == "" {
 			continue
 		}
 		if len(targetSet) > 0 && !targetSet[sess.TerminalID] && !targetSet[sess.Name] {
-			continue
-		}
-		if len(targetSet) == 0 && sess.Status == "exited" {
 			continue
 		}
 		screen, err := readHC(sess.TerminalID, 120)
