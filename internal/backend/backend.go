@@ -17,15 +17,16 @@ import (
 
 // SpawnOpts configures a new subagent spawn.
 type SpawnOpts struct {
-	Brand   string // normalized brand: codex, claude, agy, opencode
-	Model   string // resolved model ID
-	Effort  string // optional effort override
-	Name    string // optional session name (auto-generated if empty)
-	CWD     string // working directory (defaults to os.Getwd)
-	Prompt  string
-	Backend string // "auto", "hc", or "headless"
-	BG      bool   // return immediately without waiting for first turn (hc backend)
-	Timeout int    // seconds
+	Brand    string // normalized brand: pi, codex, claude, agy, opencode
+	Model    string // resolved model ID
+	Effort   string // optional effort override
+	Name     string // optional session name (auto-generated if empty)
+	CWD      string // working directory (defaults to os.Getwd)
+	Prompt   string
+	Backend  string // "auto", "hc", or "headless"
+	BG       bool   // return immediately without waiting for first turn (hc backend)
+	Worktree bool   // create an isolated git worktree for this session
+	Timeout  int    // seconds
 }
 
 // SendOpts configures a follow-up turn to an existing subagent.

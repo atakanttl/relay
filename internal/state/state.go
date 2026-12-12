@@ -11,18 +11,28 @@ import (
 
 // Session represents a live or resumable subagent spawned by relay.
 type Session struct {
-	Name       string    `json:"name"`
-	Brand      string    `json:"brand"`
-	Model      string    `json:"model"`
-	Effort     string    `json:"effort,omitempty"`
-	Backend    string    `json:"backend"` // "hc" or "headless"
-	CWD        string    `json:"cwd"`
-	TerminalID string    `json:"terminal_id,omitempty"` // hc terminal address/name
-	SessionID  string    `json:"session_id,omitempty"`  // CLI session/conversation/thread ID
-	Turns      int       `json:"turns"`
-	CreatedAt  time.Time `json:"created_at"`
-	LastTurnAt time.Time `json:"last_turn_at"`
-	LastOutput string    `json:"last_output,omitempty"`
+	Name            string    `json:"name"`
+	Brand           string    `json:"brand"`
+	Model           string    `json:"model"`
+	Effort          string    `json:"effort,omitempty"`
+	Backend         string    `json:"backend"` // "hc" or "headless"
+	Status          string    `json:"status,omitempty"` // "alive" or "exited"
+	CWD             string    `json:"cwd"`
+	TerminalID      string    `json:"terminal_id,omitempty"` // hc terminal address/name
+	SessionID       string    `json:"session_id,omitempty"`  // CLI session/conversation/thread ID
+	WorktreePath    string    `json:"worktree_path,omitempty"`
+	WorktreeBranch  string    `json:"worktree_branch,omitempty"`
+	WorktreeRepo    string    `json:"worktree_repo,omitempty"`
+	Turns           int       `json:"turns"`
+	CreatedAt       time.Time `json:"created_at"`
+	LastTurnAt      time.Time `json:"last_turn_at"`
+	LastPrompt      string    `json:"last_prompt,omitempty"`
+	LastOutput      string    `json:"last_output,omitempty"`
+	LastDurationMs  int64     `json:"last_duration_ms,omitempty"`
+	TotalDurationMs int64     `json:"total_duration_ms,omitempty"`
+	InputTokens     int       `json:"input_tokens,omitempty"`
+	OutputTokens    int       `json:"output_tokens,omitempty"`
+	CostUSD         float64   `json:"cost_usd,omitempty"`
 }
 
 // Store holds all tracked sessions on disk.
