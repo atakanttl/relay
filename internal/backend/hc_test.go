@@ -53,3 +53,26 @@ func TestExtractLatestReplyCodex(t *testing.T) {
 		t.Fatalf("got %q, want %q", got, "• 42")
 	}
 }
+
+func TestParsePiFooterStats(t *testing.T) {
+	screen := `some reply
+~/code/rig (main)
+↑8 ↓44 R11k W117 CH99.5% $0.001 (sub) 0.5%/1.0M (auto)`
+	inTok, outTok, cost, ok := parsePiFooterStats(screen)
+	if !ok {
+		t.Fatalf("expected ok=true")
+	}
+	if inTok != 8 || outTok != 44 || cost != 0.001 {
+		t.Fatalf("got (%d, %d, %v), want (8, 44, 0.001)", inTok, outTok, cost)
+	}
+
+	screenK := `↑1.2k ↓340 $0.015 (sub)`
+	inTok, outTok, cost, ok = parsePiFooterStats(screenK)
+	if !ok || inTok != 1200 || outTok != 340 || cost != 0.015 {
+		t.Fatalf("got (%d, %d, %v, %v)", inTok, outTok, cost, ok)
+	}
+
+	if _, _, _, ok := parsePiFooterStats("no footer here"); ok {
+		t.Fatalf("expected ok=false when footer absent")
+	}
+}

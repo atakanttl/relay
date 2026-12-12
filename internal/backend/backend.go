@@ -27,6 +27,10 @@ type SpawnOpts struct {
 	BG       bool   // return immediately without waiting for first turn (hc backend)
 	Worktree bool   // create an isolated git worktree for this session
 	Timeout  int    // seconds
+
+	worktreePath   string
+	worktreeBranch string
+	worktreeRepo   string
 }
 
 // SendOpts configures a follow-up turn to an existing subagent.
@@ -127,6 +131,17 @@ func Spawn(cfg *config.Config, opts SpawnOpts) (*TurnResult, error) {
 	}
 	opts.Effort = cfg.ResolveEffort(opts.Brand, opts.Model, opts.Effort)
 
+	if opts.Worktree {
+		wtPath, wtBranch, repoRoot, err := setupWorktree(opts.CWD, opts.Name)
+		if err != nil {
+			return nil, err
+		}
+		opts.CWD = wtPath
+		opts.worktreePath = wtPath
+		opts.worktreeBranch = wtBranch
+		opts.worktreeRepo = repoRoot
+	}
+
 	if chosenBackend == "hc" {
 		return spawnHC(brandCfg, opts)
 	}
@@ -187,28 +202,25 @@ func Wait(cfg *config.Config, name string, timeout int) (string, *state.Session,
 		if err := waitHC(sess.TerminalID, timeout); err != nil {
 			return "", sess, err
 		}
-		out, err := readHC(sess.TerminalID, 120)
+		screen, err := readHC(sess.TerminalID, 120)
 		if err != nil {
 			return "", sess, err
 		}
-		sess.LastOutput = out
+		reply := extractLatestReply(sess.Brand, screen, sess.LastPrompt)
+		sess.LastOutput = reply
 		sess.LastTurnAt = time.Now()
+		sess.Status = "alive"
+		updatePiFooterStats(sess, screen)
 		_ = state.Put(sess)
-		return out, sess, nil
+		return reply, sess, nil
 	}
 	return sess.LastOutput, sess, nil
 }
 
 // Kill terminates a session and removes it from the store.
 func Kill(name string) error {
-	sess, err := state.Get(name)
-	if err != nil {
-		return err
-	}
-	if sess.Backend == "hc" && sess.TerminalID != "" {
-		_ = killHC(sess.TerminalID)
-	}
-	return state.Delete(name)
+	_, err := KillWithInfo(name)
+	return err
 }
 
 // KillAll terminates all tracked sessions.
@@ -218,15 +230,15 @@ func KillAll() ([]string, error) {
 		return nil, err
 	}
 	var killed []string
+	var firstErr error
 	for _, sess := range st.List() {
-		if sess.Backend == "hc" && sess.TerminalID != "" {
-			_ = killHC(sess.TerminalID)
+		if _, err := KillWithInfo(sess.Name); err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
 		}
 		killed = append(killed, sess.Name)
 	}
-	st.Sessions = map[string]*state.Session{}
-	if err := state.Save(st); err != nil {
-		return killed, err
-	}
-	return killed, nil
+	return killed, firstErr
 }

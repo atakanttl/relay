@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os/exec"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -78,6 +79,7 @@ func buildHCCommand(brandCfg config.BrandConfig, opts SpawnOpts) []string {
 }
 
 func spawnHC(brandCfg config.BrandConfig, opts SpawnOpts) (*TurnResult, error) {
+	start := time.Now()
 	preTrustPath(opts.CWD)
 
 	cmdArgv := buildHCCommand(brandCfg, opts)
@@ -103,16 +105,21 @@ func spawnHC(brandCfg config.BrandConfig, opts SpawnOpts) (*TurnResult, error) {
 
 	now := time.Now()
 	sess := &state.Session{
-		Name:       opts.Name,
-		Brand:      opts.Brand,
-		Model:      opts.Model,
-		Effort:     opts.Effort,
-		Backend:    "hc",
-		CWD:        opts.CWD,
-		TerminalID: termID,
-		Turns:      1,
-		CreatedAt:  now,
-		LastTurnAt: now,
+		Name:           opts.Name,
+		Brand:          opts.Brand,
+		Model:          opts.Model,
+		Effort:         opts.Effort,
+		Backend:        "hc",
+		Status:         "alive",
+		CWD:            opts.CWD,
+		TerminalID:     termID,
+		WorktreePath:   opts.worktreePath,
+		WorktreeBranch: opts.worktreeBranch,
+		WorktreeRepo:   opts.worktreeRepo,
+		Turns:          1,
+		CreatedAt:      now,
+		LastTurnAt:     now,
+		LastPrompt:     opts.Prompt,
 	}
 	if err := state.Put(sess); err != nil {
 		return nil, err
@@ -137,9 +144,13 @@ func spawnHC(brandCfg config.BrandConfig, opts SpawnOpts) (*TurnResult, error) {
 	if err != nil {
 		return &TurnResult{Session: sess}, err
 	}
+	dur := time.Since(start).Milliseconds()
 	reply := extractLatestReply(opts.Brand, screen, opts.Prompt)
 	sess.LastOutput = reply
 	sess.LastTurnAt = time.Now()
+	sess.LastDurationMs = dur
+	sess.TotalDurationMs += dur
+	updatePiFooterStats(sess, screen)
 	_ = state.Put(sess)
 
 	return &TurnResult{
@@ -149,8 +160,11 @@ func spawnHC(brandCfg config.BrandConfig, opts SpawnOpts) (*TurnResult, error) {
 }
 
 func sendHC(sess *state.Session, opts SendOpts) (*TurnResult, error) {
+	start := time.Now()
 	sess.Turns++
 	sess.LastTurnAt = time.Now()
+	sess.LastPrompt = opts.Prompt
+	sess.Status = "alive"
 	_ = state.Put(sess)
 
 	if opts.BG {
@@ -168,9 +182,13 @@ func sendHC(sess *state.Session, opts SendOpts) (*TurnResult, error) {
 	if err != nil {
 		return &TurnResult{Session: sess}, err
 	}
+	dur := time.Since(start).Milliseconds()
 	reply := extractLatestReply(sess.Brand, screen, opts.Prompt)
 	sess.LastOutput = reply
 	sess.LastTurnAt = time.Now()
+	sess.LastDurationMs = dur
+	sess.TotalDurationMs += dur
+	updatePiFooterStats(sess, screen)
 	_ = state.Put(sess)
 
 	return &TurnResult{
@@ -389,4 +407,69 @@ func isDividerLine(s string) bool {
 		}
 	}
 	return true
+}
+
+var (
+	piInTokRe  = regexp.MustCompile(`↑([0-9]+(?:\.[0-9]+)?)([kKmM]?)`)
+	piOutTokRe = regexp.MustCompile(`↓([0-9]+(?:\.[0-9]+)?)([kKmM]?)`)
+	piCostRe   = regexp.MustCompile(`\$([0-9]+(?:\.[0-9]+)?)`)
+)
+
+func parseCompactTokenCount(numStr, suffix string) int {
+	val, err := strconv.ParseFloat(numStr, 64)
+	if err != nil {
+		return 0
+	}
+	switch strings.ToLower(suffix) {
+	case "k":
+		val *= 1000
+	case "m":
+		val *= 1000000
+	}
+	return int(val + 0.5)
+}
+
+// parsePiFooterStats extracts cumulative input/output tokens and cost from a Pi TUI footer line
+// (e.g. "↑8 ↓44 R11k W117 CH99.5% $0.001 (sub) ...").
+func parsePiFooterStats(screen string) (inTok, outTok int, costUSD float64, ok bool) {
+	lines := strings.Split(screen, "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := strings.TrimSpace(lines[i])
+		if line == "" {
+			continue
+		}
+		mIn := piInTokRe.FindStringSubmatch(line)
+		mOut := piOutTokRe.FindStringSubmatch(line)
+		if mIn == nil || mOut == nil {
+			continue
+		}
+		inTok = parseCompactTokenCount(mIn[1], mIn[2])
+		outTok = parseCompactTokenCount(mOut[1], mOut[2])
+		if mCost := piCostRe.FindStringSubmatch(line); mCost != nil {
+			if c, err := strconv.ParseFloat(mCost[1], 64); err == nil {
+				costUSD = c
+			}
+		}
+		return inTok, outTok, costUSD, true
+	}
+	return 0, 0, 0, false
+}
+
+func updatePiFooterStats(sess *state.Session, screen string) {
+	if sess == nil || sess.Brand != "pi" {
+		return
+	}
+	inTok, outTok, costUSD, ok := parsePiFooterStats(screen)
+	if !ok {
+		return
+	}
+	if inTok > 0 {
+		sess.InputTokens = inTok
+	}
+	if outTok > 0 {
+		sess.OutputTokens = outTok
+	}
+	if costUSD > 0 {
+		sess.CostUSD = costUSD
+	}
 }

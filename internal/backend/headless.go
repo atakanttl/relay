@@ -12,25 +12,43 @@ import (
 	"relay/internal/state"
 )
 
+type turnUsage struct {
+	InputTokens  int
+	OutputTokens int
+	CostUSD      float64
+}
+
 func spawnHeadless(brandCfg config.BrandConfig, opts SpawnOpts) (*TurnResult, error) {
-	sessionID, text, err := runHeadlessTurn(brandCfg, opts.Brand, opts.Model, opts.Effort, opts.CWD, "", opts.Prompt, opts.Timeout)
+	start := time.Now()
+	sessionID, text, usage, err := runHeadlessTurn(brandCfg, opts.Brand, opts.Model, opts.Effort, opts.CWD, "", opts.Prompt, opts.Timeout)
 	if err != nil {
 		return nil, err
 	}
+	dur := time.Since(start).Milliseconds()
 
 	now := time.Now()
 	sess := &state.Session{
-		Name:       opts.Name,
-		Brand:      opts.Brand,
-		Model:      opts.Model,
-		Effort:     opts.Effort,
-		Backend:    "headless",
-		CWD:        opts.CWD,
-		SessionID:  sessionID,
-		Turns:      1,
-		CreatedAt:  now,
-		LastTurnAt: now,
-		LastOutput: text,
+		Name:            opts.Name,
+		Brand:           opts.Brand,
+		Model:           opts.Model,
+		Effort:          opts.Effort,
+		Backend:         "headless",
+		Status:          "alive",
+		CWD:             opts.CWD,
+		SessionID:       sessionID,
+		WorktreePath:    opts.worktreePath,
+		WorktreeBranch:  opts.worktreeBranch,
+		WorktreeRepo:    opts.worktreeRepo,
+		Turns:           1,
+		CreatedAt:       now,
+		LastTurnAt:      now,
+		LastPrompt:      opts.Prompt,
+		LastOutput:      text,
+		LastDurationMs:  dur,
+		TotalDurationMs: dur,
+		InputTokens:     usage.InputTokens,
+		OutputTokens:    usage.OutputTokens,
+		CostUSD:         usage.CostUSD,
 	}
 	if err := state.Put(sess); err != nil {
 		return nil, err
@@ -46,16 +64,25 @@ func sendHeadless(brandCfg config.BrandConfig, sess *state.Session, opts SendOpt
 	if sess.SessionID == "" {
 		return nil, fmt.Errorf("session %q has no stored headless session ID to resume", sess.Name)
 	}
-	sessionID, text, err := runHeadlessTurn(brandCfg, sess.Brand, sess.Model, sess.Effort, sess.CWD, sess.SessionID, opts.Prompt, opts.Timeout)
+	start := time.Now()
+	sessionID, text, usage, err := runHeadlessTurn(brandCfg, sess.Brand, sess.Model, sess.Effort, sess.CWD, sess.SessionID, opts.Prompt, opts.Timeout)
 	if err != nil {
 		return nil, err
 	}
+	dur := time.Since(start).Milliseconds()
 	if sessionID != "" {
 		sess.SessionID = sessionID
 	}
 	sess.Turns++
+	sess.Status = "alive"
 	sess.LastTurnAt = time.Now()
+	sess.LastPrompt = opts.Prompt
 	sess.LastOutput = text
+	sess.LastDurationMs = dur
+	sess.TotalDurationMs += dur
+	sess.InputTokens += usage.InputTokens
+	sess.OutputTokens += usage.OutputTokens
+	sess.CostUSD += usage.CostUSD
 	if err := state.Put(sess); err != nil {
 		return nil, err
 	}
@@ -66,7 +93,7 @@ func sendHeadless(brandCfg config.BrandConfig, sess *state.Session, opts SendOpt
 	}, nil
 }
 
-func runHeadlessTurn(brandCfg config.BrandConfig, brand, model, effort, cwd, resumeID, prompt string, timeoutSec int) (sessionID string, text string, err error) {
+func runHeadlessTurn(brandCfg config.BrandConfig, brand, model, effort, cwd, resumeID, prompt string, timeoutSec int) (sessionID string, text string, usage turnUsage, err error) {
 	ctx := context.Background()
 	var cancel context.CancelFunc
 	if timeoutSec > 0 {
@@ -137,7 +164,7 @@ func runHeadlessTurn(brandCfg config.BrandConfig, brand, model, effort, cwd, res
 		args = append(args, prompt)
 
 	default:
-		return "", "", fmt.Errorf("unsupported headless brand %q", brand)
+		return "", "", turnUsage{}, fmt.Errorf("unsupported headless brand %q", brand)
 	}
 
 	cmd := exec.CommandContext(ctx, bin, args...)
@@ -145,20 +172,20 @@ func runHeadlessTurn(brandCfg config.BrandConfig, brand, model, effort, cwd, res
 	rawOut, runErr := cmd.CombinedOutput()
 	outStr := strings.TrimSpace(string(rawOut))
 	if runErr != nil {
-		return "", "", fmt.Errorf("%s headless turn failed: %w\n%s", brand, runErr, outStr)
+		return "", "", turnUsage{}, fmt.Errorf("%s headless turn failed: %w\n%s", brand, runErr, outStr)
 	}
 
 	switch brand {
 	case "pi":
 		text = outStr
 	case "codex":
-		sessionID, text = parseCodexJSONL(outStr)
+		sessionID, text, usage = parseCodexJSONLWithUsage(outStr)
 	case "claude":
-		sessionID, text = parseGenericJSON(outStr)
+		sessionID, text, usage = parseGenericJSONWithUsage(outStr)
 	case "agy":
-		sessionID, text = parseGenericJSON(outStr)
+		sessionID, text, usage = parseGenericJSONWithUsage(outStr)
 	case "opencode":
-		sessionID, text = parseOpenCodeJSONL(outStr)
+		sessionID, text, usage = parseOpenCodeJSONLWithUsage(outStr)
 	}
 
 	if sessionID == "" {
@@ -167,12 +194,44 @@ func runHeadlessTurn(brandCfg config.BrandConfig, brand, model, effort, cwd, res
 	if text == "" {
 		text = outStr
 	}
-	return sessionID, strings.TrimSpace(text), nil
+	return sessionID, strings.TrimSpace(text), usage, nil
+}
+
+func asInt(v any) int {
+	switch n := v.(type) {
+	case float64:
+		return int(n)
+	case int:
+		return n
+	case int64:
+		return int(n)
+	default:
+		return 0
+	}
+}
+
+func asFloat(v any) float64 {
+	switch n := v.(type) {
+	case float64:
+		return n
+	case int:
+		return float64(n)
+	case int64:
+		return float64(n)
+	default:
+		return 0
+	}
 }
 
 func parseCodexJSONL(raw string) (string, string) {
+	id, txt, _ := parseCodexJSONLWithUsage(raw)
+	return id, txt
+}
+
+func parseCodexJSONLWithUsage(raw string) (string, string, turnUsage) {
 	var threadID string
 	var messages []string
+	var usage turnUsage
 
 	for _, line := range strings.Split(raw, "\n") {
 		line = strings.TrimSpace(line)
@@ -193,32 +252,43 @@ func parseCodexJSONL(raw string) (string, string) {
 				}
 			}
 		}
+		if evt["type"] == "turn.completed" {
+			if u, ok := evt["usage"].(map[string]any); ok {
+				usage.InputTokens += asInt(u["input_tokens"])
+				usage.OutputTokens += asInt(u["output_tokens"])
+			}
+		}
 	}
-	return threadID, strings.Join(messages, "\n\n")
+	return threadID, strings.Join(messages, "\n\n"), usage
 }
 
 func parseGenericJSON(raw string) (string, string) {
+	id, txt, _ := parseGenericJSONWithUsage(raw)
+	return id, txt
+}
+
+func parseGenericJSONWithUsage(raw string) (string, string, turnUsage) {
 	// Try parsing the whole payload as a single JSON object first.
-	if id, txt, ok := extractJSONSessionAndText(raw); ok {
-		return id, txt
+	if id, txt, usage, ok := extractJSONSessionAndText(raw); ok {
+		return id, txt, usage
 	}
 	// Otherwise scan lines from bottom to top for a JSON object.
 	lines := strings.Split(raw, "\n")
 	for i := len(lines) - 1; i >= 0; i-- {
 		line := strings.TrimSpace(lines[i])
 		if strings.HasPrefix(line, "{") {
-			if id, txt, ok := extractJSONSessionAndText(line); ok {
-				return id, txt
+			if id, txt, usage, ok := extractJSONSessionAndText(line); ok {
+				return id, txt, usage
 			}
 		}
 	}
-	return "", raw
+	return "", raw, turnUsage{}
 }
 
-func extractJSONSessionAndText(s string) (string, string, bool) {
+func extractJSONSessionAndText(s string) (string, string, turnUsage, bool) {
 	var obj map[string]any
 	if err := json.Unmarshal([]byte(s), &obj); err != nil {
-		return "", "", false
+		return "", "", turnUsage{}, false
 	}
 	var id string
 	for _, k := range []string{"session_id", "conversation_id", "sessionID", "conversationId", "thread_id"} {
@@ -234,12 +304,28 @@ func extractJSONSessionAndText(s string) (string, string, bool) {
 			break
 		}
 	}
-	return id, txt, id != "" || txt != ""
+	var usage turnUsage
+	if u, ok := obj["usage"].(map[string]any); ok {
+		usage.InputTokens = asInt(u["input_tokens"])
+		usage.OutputTokens = asInt(u["output_tokens"])
+	}
+	if c := asFloat(obj["total_cost_usd"]); c > 0 {
+		usage.CostUSD = c
+	} else if c := asFloat(obj["cost_usd"]); c > 0 {
+		usage.CostUSD = c
+	}
+	return id, txt, usage, id != "" || txt != ""
 }
 
 func parseOpenCodeJSONL(raw string) (string, string) {
+	id, txt, _ := parseOpenCodeJSONLWithUsage(raw)
+	return id, txt
+}
+
+func parseOpenCodeJSONLWithUsage(raw string) (string, string, turnUsage) {
 	var sessionID string
 	var parts []string
+	var usage turnUsage
 
 	for _, line := range strings.Split(raw, "\n") {
 		line = strings.TrimSpace(line)
@@ -261,10 +347,24 @@ func parseOpenCodeJSONL(raw string) (string, string) {
 					parts = append(parts, txt)
 				}
 			}
+			if tok, ok := part["tokens"].(map[string]any); ok {
+				usage.InputTokens += asInt(tok["input"])
+				usage.OutputTokens += asInt(tok["output"])
+			}
+			if c := asFloat(part["cost"]); c > 0 {
+				usage.CostUSD += c
+			}
+		}
+		if tok, ok := evt["tokens"].(map[string]any); ok {
+			usage.InputTokens += asInt(tok["input"])
+			usage.OutputTokens += asInt(tok["output"])
+		}
+		if c := asFloat(evt["cost"]); c > 0 {
+			usage.CostUSD += c
 		}
 		if txt, ok := evt["text"].(string); ok && txt != "" {
 			parts = append(parts, txt)
 		}
 	}
-	return sessionID, strings.Join(parts, "")
+	return sessionID, strings.Join(parts, ""), usage
 }
