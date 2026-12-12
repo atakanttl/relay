@@ -37,4 +37,4 @@ relay prune --stale 2h                                  # clean up exited + idle
 relay kill rev                                          # stop session (& clean up clean worktree)
 ```
 
-> **Note:** `--bg`, `relay wait --any`, `relay wait --all`, and `relay attach` require the Herdr (`hc`) backend. Headless spawns run synchronously.
+> **Note:** `--bg`, `relay wait --any`, and `relay wait --all` require the Herdr (`hc`) backend (headless spawns run synchronously). `relay attach <name>` works on **both**: live PTY attach (`Ctrl+Q` to detach) on `hc`, and interactive CLI session resume on `headless`.

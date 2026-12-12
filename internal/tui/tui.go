@@ -498,12 +498,16 @@ func (m Model) handleSessionsKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "a":
 		if len(m.sessions) > 0 && m.sessionIdx < len(m.sessions) {
 			sel := m.sessions[m.sessionIdx]
-			if sel.Backend != "hc" || sel.TerminalID == "" {
-				m.setErr(fmt.Sprintf("%s is a %s session (no interactive terminal to attach)", sel.Name, sel.Backend))
-				return m, nil
-			}
 			if sel.Status == "exited" {
 				m.setErr(fmt.Sprintf("%s has exited (cannot attach)", sel.Name))
+				return m, nil
+			}
+			if sel.Backend == "hc" && sel.TerminalID == "" {
+				m.setErr(fmt.Sprintf("%s has no hc terminal ID to attach", sel.Name))
+				return m, nil
+			}
+			if sel.Backend != "hc" && sel.SessionID == "" {
+				m.setErr(fmt.Sprintf("%s is a %s session with no session ID to resume", sel.Name, sel.Backend))
 				return m, nil
 			}
 			exe, err := os.Executable()

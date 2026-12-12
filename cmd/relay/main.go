@@ -51,7 +51,7 @@ func run(args []string) error {
 	case "read":
 		return cmdRead(args[1:])
 	case "attach":
-		return cmdAttach(args[1:])
+		return cmdAttach(cfg, args[1:])
 	case "ls", "list":
 		return cmdList(args[1:])
 	case "prune":
@@ -425,11 +425,11 @@ func cmdRead(args []string) error {
 	return nil
 }
 
-func cmdAttach(args []string) error {
+func cmdAttach(cfg *config.Config, args []string) error {
 	if len(args) < 1 {
 		return fmt.Errorf("usage: relay attach <name>")
 	}
-	return backend.Attach(args[0])
+	return backend.Attach(cfg, args[0])
 }
 
 func cmdList(args []string) error {
@@ -841,7 +841,7 @@ Usage:
   relay wait --all [flags]                Wait for all active sessions
   relay wait --any [flags]                Wait for the next active session to finish
   relay read [flags] <name>               Read a session's latest output
-  relay attach <name>                     Attach to a live hc session (detach: ctrl+q or ctrl+\)
+  relay attach <name>                     Attach to a session (hc: ctrl+q to detach; headless: interactive resume)
   relay ls [--json]                       List sessions with live status & stats
   relay prune [--stale 2h] [--json]       Remove exited (and optionally stale) sessions from state
   relay kill [--json] <name>... | --all   Terminate session(s) (and clean up worktree)

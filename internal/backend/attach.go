@@ -2,17 +2,20 @@ package backend
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"os/signal"
 	"regexp"
+	"strings"
 	"syscall"
 
 	"github.com/charmbracelet/x/term"
 	"github.com/creack/pty"
 
+	"relay/internal/config"
 	"relay/internal/state"
 )
 
@@ -49,17 +52,89 @@ func findDetachOffset(chunk []byte) int {
 	return best
 }
 
-// Attach connects the current terminal to a live hc session, translating Ctrl+Q
-// (and Ctrl+\) in both legacy and Kitty/CSI-u keyboard modes into a clean detach.
-func Attach(name string) error {
+// Attach connects the current terminal to a live hc session (translating Ctrl+Q/Ctrl+\
+// into a clean detach), OR resumes a headless session interactively by its stored SessionID.
+func Attach(cfg *config.Config, name string) error {
 	sess, err := state.Get(name)
 	if err != nil {
 		return err
 	}
-	if sess.Backend != "hc" || sess.TerminalID == "" {
-		return fmt.Errorf("%s is a %s session (no interactive hc terminal to attach)", sess.Name, sess.Backend)
+	if sess.Backend == "hc" {
+		if sess.TerminalID == "" {
+			return fmt.Errorf("%s has no hc terminal ID to attach", sess.Name)
+		}
+		return AttachTerminal(sess.TerminalID)
 	}
-	return AttachTerminal(sess.TerminalID)
+	return attachHeadless(cfg, sess)
+}
+
+func buildHeadlessAttachArgs(brandCfg config.BrandConfig, sess *state.Session) (bin string, args []string, extraEnv []string, err error) {
+	if sess.SessionID == "" {
+		return "", nil, nil, fmt.Errorf("%s has no stored session ID to resume interactively", sess.Name)
+	}
+	bin = brandCfg.Command
+	switch sess.Brand {
+	case "pi":
+		args = []string{"--session-id", sess.SessionID, "--model", sess.Model}
+		if sess.Effort != "" {
+			args = append(args, "--thinking", sess.Effort)
+		}
+	case "codex":
+		args = []string{"--no-daemon", "resume", sess.SessionID}
+	case "claude":
+		args = []string{"--resume", sess.SessionID, "--permission-mode", "acceptEdits", "--model", sess.Model}
+		if sess.Effort != "" {
+			args = append(args, "--effort", sess.Effort)
+		}
+	case "agy":
+		args = []string{"--conversation", sess.SessionID, "--mode", "accept-edits", "--model", sess.Model}
+		if sess.Effort != "" {
+			args = append(args, "--effort", sess.Effort)
+		}
+	case "opencode":
+		modelSpec := sess.Model
+		if sess.Effort != "" && !strings.Contains(modelSpec, "#") {
+			modelSpec = modelSpec + "#" + sess.Effort
+		}
+		cfgJSON, _ := json.Marshal(map[string]string{"model": modelSpec})
+		extraEnv = []string{"OPENCODE_CONFIG_CONTENT=" + string(cfgJSON)}
+		args = []string{"--standalone", "--auto", "--session", sess.SessionID}
+	default:
+		return "", nil, nil, fmt.Errorf("interactive headless attach is not supported for brand %q", sess.Brand)
+	}
+	return bin, args, extraEnv, nil
+}
+
+func attachHeadless(cfg *config.Config, sess *state.Session) error {
+	if cfg == nil {
+		var err error
+		cfg, err = config.Load()
+		if err != nil {
+			return err
+		}
+	}
+	brandCfg, ok := cfg.Brands[sess.Brand]
+	if !ok {
+		return fmt.Errorf("brand %q not configured", sess.Brand)
+	}
+	bin, args, extraEnv, err := buildHeadlessAttachArgs(brandCfg, sess)
+	if err != nil {
+		return err
+	}
+	cmd := exec.Command(bin, args...)
+	if sess.CWD != "" {
+		cmd.Dir = sess.CWD
+	}
+	cmd.Stdin = os.Stdin
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	env := os.Environ()
+	if nextDepth, derr := checkAndNextRelayDepth(); derr == nil && nextDepth > 0 {
+		env = append(env, fmt.Sprintf("RELAY_DEPTH=%d", nextDepth))
+	}
+	env = append(env, extraEnv...)
+	cmd.Env = env
+	return cmd.Run()
 }
 
 // AttachTerminal proxies `hc attach <termID>` through a local PTY so Ctrl+Q detaches cleanly

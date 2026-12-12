@@ -73,13 +73,19 @@ func TestHandleSessionsKeyAttachGuards(t *testing.T) {
 				TerminalID: "t99",
 				Status:     "exited",
 			},
+			{
+				Name:      "hl-resumable",
+				Backend:   "headless",
+				SessionID: "sess-123",
+				Status:    "alive",
+			},
 		},
 	}
 
-	// Headless session -> clear error message
+	// Headless session without SessionID -> clear error message
 	next, cmd := m.handleSessionsKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'a'}})
 	if cmd != nil {
-		t.Fatal("expected nil cmd when attaching to headless session")
+		t.Fatal("expected nil cmd when attaching to headless session without session ID")
 	}
 	nm := next.(Model)
 	if !nm.statusErr || !strings.Contains(nm.statusMsg, "headless") {
@@ -95,5 +101,12 @@ func TestHandleSessionsKeyAttachGuards(t *testing.T) {
 	nm2 := next2.(Model)
 	if !nm2.statusErr || !strings.Contains(nm2.statusMsg, "exited") {
 		t.Fatalf("expected exited attach error, got err=%v msg=%q", nm2.statusErr, nm2.statusMsg)
+	}
+
+	// Headless session WITH SessionID -> returns exec command to resume interactively
+	nm2.sessionIdx = 2
+	_, cmd3 := nm2.handleSessionsKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'a'}})
+	if cmd3 == nil {
+		t.Fatal("expected non-nil exec cmd when attaching to resumable headless session")
 	}
 }

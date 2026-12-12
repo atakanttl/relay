@@ -1,6 +1,12 @@
 package backend
 
-import "testing"
+import (
+	"strings"
+	"testing"
+
+	"relay/internal/config"
+	"relay/internal/state"
+)
 
 func TestFindDetachOffset(t *testing.T) {
 	cases := []struct {
@@ -28,5 +34,48 @@ func TestFindDetachOffset(t *testing.T) {
 				t.Fatalf("findDetachOffset(%q) = %d, want %d", tc.input, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestBuildHeadlessAttachArgs(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cases := []struct {
+		brand     string
+		model     string
+		effort    string
+		wantFlag  string
+		wantValue string
+	}{
+		{"pi", "anthropic/claude-haiku-5-5", "medium", "--session-id", "sid-1"},
+		{"codex", "gpt-6-luna", "low", "resume", "sid-2"},
+		{"claude", "haiku", "high", "--resume", "sid-3"},
+		{"agy", "gemini-4-neon-high", "high", "--conversation", "sid-4"},
+		{"opencode", "opencode-go/glm-5.3", "", "--session", "sid-5"},
+	}
+	for _, tc := range cases {
+		sess := &state.Session{
+			Name:      "test-" + tc.brand,
+			Brand:     tc.brand,
+			Model:     tc.model,
+			Effort:    tc.effort,
+			Backend:   "headless",
+			SessionID: tc.wantValue,
+		}
+		bin, args, _, err := buildHeadlessAttachArgs(cfg.Brands[tc.brand], sess)
+		if err != nil {
+			t.Fatalf("%s: unexpected err: %v", tc.brand, err)
+		}
+		if bin == "" {
+			t.Fatalf("%s: empty bin", tc.brand)
+		}
+		joined := strings.Join(args, " ")
+		if !strings.Contains(joined, tc.wantFlag+" "+tc.wantValue) {
+			t.Fatalf("%s: args %q missing %q", tc.brand, joined, tc.wantFlag+" "+tc.wantValue)
+		}
+	}
+
+	// Missing session ID must fail cleanly.
+	if _, _, _, err := buildHeadlessAttachArgs(cfg.Brands["pi"], &state.Session{Name: "empty", Brand: "pi"}); err == nil {
+		t.Fatalf("expected error when SessionID is empty")
 	}
 }
