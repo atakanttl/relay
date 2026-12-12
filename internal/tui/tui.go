@@ -939,13 +939,15 @@ func truncateText(s string, max int) string {
 }
 
 func (m Model) viewModels(totalW int) string {
-	leftWidth := 32
-	if totalW < 84 {
-		leftWidth = 24
+	leftWidth := 40
+	if totalW < 90 {
+		leftWidth = 30
+	} else if totalW >= 115 {
+		leftWidth = 44
 	}
 	rightWidth := totalW - leftWidth - 5 // borders(4) + gap(1)
-	if rightWidth < 32 {
-		rightWidth = 32
+	if rightWidth < 34 {
+		rightWidth = 34
 	}
 
 	innerH := m.bodyInnerHeight()
