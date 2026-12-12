@@ -29,6 +29,7 @@ type BrandConfig struct {
 // Config is the top-level relay configuration persisted at ~/.config/relay/config.json.
 type Config struct {
 	DefaultTimeout int                    `json:"default_timeout"`
+	Theme          string                 `json:"theme,omitempty"`
 	Brands         map[string]BrandConfig `json:"brands"`
 }
 
@@ -51,6 +52,7 @@ func (c *Config) Clone() *Config {
 	}
 	out := &Config{
 		DefaultTimeout: c.DefaultTimeout,
+		Theme:          c.Theme,
 		Brands:         make(map[string]BrandConfig, len(c.Brands)),
 	}
 	for k, b := range c.Brands {

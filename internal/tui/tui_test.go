@@ -150,4 +150,15 @@ func TestTUIInputBracketedPasteAndKillAllReset(t *testing.T) {
 	if s2.(Model).confirmKillAll {
 		t.Fatalf("expected confirmKillAll to reset on tab switch")
 	}
+
+	// 3. Pressing 't' cycles themes (including light themes) and persists to config.
+	t1, _ := s2.(Model).Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'t'}})
+	tm1 := t1.(Model)
+	if tm1.cfg.Theme != "catppuccin-latte" {
+		t.Fatalf("expected catppuccin-latte after first t, got %q", tm1.cfg.Theme)
+	}
+	reloaded, err := config.Load()
+	if err != nil || reloaded.Theme != "catppuccin-latte" {
+		t.Fatalf("expected persisted theme catppuccin-latte, got %q (err=%v)", reloaded.Theme, err)
+	}
 }
