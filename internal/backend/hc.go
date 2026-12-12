@@ -26,18 +26,24 @@ func preTrustPath(cwd string) {
 	_ = exec.Command("trust-path", cwd).Run()
 }
 
-func buildHCCommand(brandCfg config.BrandConfig, opts SpawnOpts) []string {
+const defaultHCReadLines = 500
+
+func buildHCCommand(brandCfg config.BrandConfig, opts SpawnOpts, transcriptPath, claudeSessionID string) []string {
 	bin := brandCfg.Command
+	depthEnv := fmt.Sprintf("RELAY_DEPTH=%d", opts.nextDepth)
 	switch opts.Brand {
 	case "pi":
-		argv := []string{bin, "--model", opts.Model}
+		argv := []string{"env", depthEnv, bin, "--model", opts.Model}
+		if transcriptPath != "" {
+			argv = append(argv, "--session", transcriptPath)
+		}
 		if opts.Effort != "" {
 			argv = append(argv, "--thinking", opts.Effort)
 		}
 		return argv
 
 	case "codex":
-		argv := []string{bin, "--no-daemon", "-m", opts.Model}
+		argv := []string{"env", depthEnv, bin, "--no-daemon", "-m", opts.Model}
 		if opts.Effort != "" {
 			argv = append(argv, "-c", fmt.Sprintf("model_reasoning_effort=%q", opts.Effort))
 		}
@@ -45,14 +51,17 @@ func buildHCCommand(brandCfg config.BrandConfig, opts SpawnOpts) []string {
 		return argv
 
 	case "claude":
-		argv := []string{bin, "--model", opts.Model}
+		argv := []string{"env", depthEnv, bin, "--model", opts.Model, "--permission-mode", "acceptEdits"}
+		if claudeSessionID != "" {
+			argv = append(argv, "--session-id", claudeSessionID)
+		}
 		if opts.Effort != "" {
 			argv = append(argv, "--effort", opts.Effort)
 		}
 		return argv
 
 	case "agy":
-		argv := []string{bin, "--model", opts.Model}
+		argv := []string{"env", depthEnv, bin, "--mode", "accept-edits", "--model", opts.Model}
 		if opts.Effort != "" {
 			argv = append(argv, "--effort", opts.Effort)
 		}
@@ -67,6 +76,7 @@ func buildHCCommand(brandCfg config.BrandConfig, opts SpawnOpts) []string {
 		cfgJSON, _ := json.Marshal(map[string]string{"model": modelSpec})
 		return []string{
 			"env",
+			depthEnv,
 			"OPENCODE_CONFIG_CONTENT=" + string(cfgJSON),
 			bin,
 			"--standalone",
@@ -74,33 +84,42 @@ func buildHCCommand(brandCfg config.BrandConfig, opts SpawnOpts) []string {
 		}
 
 	default:
-		return []string{bin}
+		return []string{"env", depthEnv, bin}
 	}
+}
+
+// captureHCReply prefers structured JSONL transcripts (pi, claude) for full untruncated replies
+// and exact usage stats, falling back to cleaned 500-line terminal screen extraction.
+func captureHCReply(sess *state.Session) (string, error) {
+	if reply, u, ok := readStructuredReply(sess); ok && strings.TrimSpace(reply) != "" {
+		if u.InputTokens > 0 || u.OutputTokens > 0 {
+			sess.InputTokens = u.InputTokens
+			sess.OutputTokens = u.OutputTokens
+		}
+		if u.CostUSD > 0 {
+			sess.CostUSD = u.CostUSD
+		}
+		return reply, nil
+	}
+	screen, err := readHC(sess.TerminalID, defaultHCReadLines)
+	if err != nil {
+		return "", err
+	}
+	reply := extractLatestReply(sess.Brand, screen, sess.LastPrompt)
+	updatePiFooterStats(sess, screen)
+	return reply, nil
 }
 
 func spawnHC(brandCfg config.BrandConfig, opts SpawnOpts) (*TurnResult, error) {
 	start := time.Now()
 	preTrustPath(opts.CWD)
 
-	cmdArgv := buildHCCommand(brandCfg, opts)
-	hcArgs := []string{
-		"run", "--bg", "--json",
-		"--name", opts.Name,
-		"--cwd", opts.CWD,
-		"--",
-	}
-	hcArgs = append(hcArgs, cmdArgv...)
-
-	out, err := exec.Command("hc", hcArgs...).CombinedOutput()
-	if err != nil {
-		return nil, fmt.Errorf("hc run failed: %w\n%s", err, strings.TrimSpace(string(out)))
-	}
-
-	var resp hcRunResponse
-	_ = json.Unmarshal(out, &resp)
-	termID := resp.Address
-	if termID == "" {
-		termID = opts.Name
+	var transcriptPath string
+	var claudeSessionID string
+	if opts.Brand == "pi" {
+		transcriptPath = piTranscriptPath(opts.Name)
+	} else if opts.Brand == "claude" {
+		claudeSessionID = newUUIDv4()
 	}
 
 	now := time.Now()
@@ -112,7 +131,8 @@ func spawnHC(brandCfg config.BrandConfig, opts SpawnOpts) (*TurnResult, error) {
 		Backend:        "hc",
 		Status:         "alive",
 		CWD:            opts.CWD,
-		TerminalID:     termID,
+		SessionID:      claudeSessionID,
+		TranscriptPath: transcriptPath,
 		WorktreePath:   opts.worktreePath,
 		WorktreeBranch: opts.worktreeBranch,
 		WorktreeRepo:   opts.worktreeRepo,
@@ -121,6 +141,33 @@ func spawnHC(brandCfg config.BrandConfig, opts SpawnOpts) (*TurnResult, error) {
 		LastTurnAt:     now,
 		LastPrompt:     opts.Prompt,
 	}
+	// Atomically reserve the session name under flock before launching hc.
+	if err := state.PutNew(sess); err != nil {
+		return nil, err
+	}
+
+	cmdArgv := buildHCCommand(brandCfg, opts, transcriptPath, claudeSessionID)
+	hcArgs := []string{
+		"run", "--bg", "--json",
+		"--name", opts.Name,
+		"--cwd", opts.CWD,
+		"--",
+	}
+	hcArgs = append(hcArgs, cmdArgv...)
+
+	out, err := exec.Command("hc", hcArgs...).CombinedOutput()
+	if err != nil {
+		_ = state.Delete(opts.Name)
+		return nil, fmt.Errorf("hc run failed: %w\n%s", err, strings.TrimSpace(string(out)))
+	}
+
+	var resp hcRunResponse
+	_ = json.Unmarshal(out, &resp)
+	termID := resp.Address
+	if termID == "" {
+		termID = opts.Name
+	}
+	sess.TerminalID = termID
 	if err := state.Put(sess); err != nil {
 		return nil, err
 	}
@@ -140,17 +187,15 @@ func spawnHC(brandCfg config.BrandConfig, opts SpawnOpts) (*TurnResult, error) {
 		return &TurnResult{Session: sess, Running: true}, err
 	}
 
-	screen, err := readHC(termID, 120)
+	reply, err := captureHCReply(sess)
 	if err != nil {
 		return &TurnResult{Session: sess}, err
 	}
 	dur := time.Since(start).Milliseconds()
-	reply := extractLatestReply(opts.Brand, screen, opts.Prompt)
 	sess.LastOutput = reply
 	sess.LastTurnAt = time.Now()
 	sess.LastDurationMs = dur
 	sess.TotalDurationMs += dur
-	updatePiFooterStats(sess, screen)
 	_ = state.Put(sess)
 
 	return &TurnResult{
@@ -178,17 +223,15 @@ func sendHC(sess *state.Session, opts SendOpts) (*TurnResult, error) {
 		return &TurnResult{Session: sess, Running: true}, err
 	}
 
-	screen, err := readHC(sess.TerminalID, 120)
+	reply, err := captureHCReply(sess)
 	if err != nil {
 		return &TurnResult{Session: sess}, err
 	}
 	dur := time.Since(start).Milliseconds()
-	reply := extractLatestReply(sess.Brand, screen, opts.Prompt)
 	sess.LastOutput = reply
 	sess.LastTurnAt = time.Now()
 	sess.LastDurationMs = dur
 	sess.TotalDurationMs += dur
-	updatePiFooterStats(sess, screen)
 	_ = state.Put(sess)
 
 	return &TurnResult{
@@ -398,7 +441,7 @@ func isFooterBoundary(brand, trimmed string) bool {
 			return true
 		}
 	case "pi":
-		if strings.Contains(trimmed, "(sub)") && strings.Contains(trimmed, "$0.") {
+		if strings.Contains(trimmed, "↑") && strings.Contains(trimmed, "↓") && piCostRe.MatchString(trimmed) {
 			return true
 		}
 	case "claude":

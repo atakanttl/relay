@@ -8,12 +8,34 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
 	"relay/internal/config"
 	"relay/internal/state"
 )
+
+const defaultMaxRelayDepth = 2
+
+func checkAndNextRelayDepth() (int, error) {
+	cur := 0
+	if raw := strings.TrimSpace(os.Getenv("RELAY_DEPTH")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n >= 0 {
+			cur = n
+		}
+	}
+	maxDepth := defaultMaxRelayDepth
+	if raw := strings.TrimSpace(os.Getenv("RELAY_MAX_DEPTH")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			maxDepth = n
+		}
+	}
+	if cur >= maxDepth {
+		return 0, fmt.Errorf("max relay recursion depth (%d) reached (RELAY_DEPTH=%d); refusing to spawn nested subagent (override with RELAY_MAX_DEPTH)", maxDepth, cur)
+	}
+	return cur + 1, nil
+}
 
 // SpawnOpts configures a new subagent spawn.
 type SpawnOpts struct {
@@ -31,6 +53,7 @@ type SpawnOpts struct {
 	worktreePath   string
 	worktreeBranch string
 	worktreeRepo   string
+	nextDepth      int
 }
 
 // SendOpts configures a follow-up turn to an existing subagent.
@@ -90,6 +113,12 @@ func generateName(brand string) string {
 
 // Spawn creates a new persistent subagent session and runs its first turn.
 func Spawn(cfg *config.Config, opts SpawnOpts) (*TurnResult, error) {
+	nextDepth, err := checkAndNextRelayDepth()
+	if err != nil {
+		return nil, err
+	}
+	opts.nextDepth = nextDepth
+
 	chosenBackend, err := DetectBackend(opts.Backend)
 	if err != nil {
 		return nil, err
@@ -117,12 +146,6 @@ func Spawn(cfg *config.Config, opts SpawnOpts) (*TurnResult, error) {
 	if name == "" {
 		name = generateName(opts.Brand)
 	}
-	// Ensure no collision with an existing session name.
-	if st, err := state.Load(); err == nil {
-		if _, exists := st.Sessions[name]; exists {
-			return nil, fmt.Errorf("session %q already exists (use `relay send %s ...` to continue it, or `relay kill %s` first)", name, name, name)
-		}
-	}
 	opts.Name = name
 
 	brandCfg, ok := cfg.Brands[opts.Brand]
@@ -144,6 +167,9 @@ func Spawn(cfg *config.Config, opts SpawnOpts) (*TurnResult, error) {
 
 	if chosenBackend == "hc" {
 		return spawnHC(brandCfg, opts)
+	}
+	if opts.BG {
+		fmt.Fprintln(os.Stderr, "relay: note: --bg is only asynchronous on the Herdr (hc) backend; running synchronously on headless")
 	}
 	return spawnHeadless(brandCfg, opts)
 }
@@ -202,15 +228,15 @@ func Wait(cfg *config.Config, name string, timeout int) (string, *state.Session,
 		if err := waitHC(sess.TerminalID, timeout); err != nil {
 			return "", sess, err
 		}
-		screen, err := readHC(sess.TerminalID, 120)
+		reply, err := captureHCReply(sess)
 		if err != nil {
 			return "", sess, err
 		}
-		reply := extractLatestReply(sess.Brand, screen, sess.LastPrompt)
+		if reply != sess.LastOutput {
+			sess.LastTurnAt = time.Now()
+		}
 		sess.LastOutput = reply
-		sess.LastTurnAt = time.Now()
 		sess.Status = "alive"
-		updatePiFooterStats(sess, screen)
 		_ = state.Put(sess)
 		return reply, sess, nil
 	}

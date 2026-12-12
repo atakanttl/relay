@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"syscall"
 	"time"
 )
 
@@ -15,11 +16,12 @@ type Session struct {
 	Brand           string    `json:"brand"`
 	Model           string    `json:"model"`
 	Effort          string    `json:"effort,omitempty"`
-	Backend         string    `json:"backend"` // "hc" or "headless"
+	Backend         string    `json:"backend"`          // "hc" or "headless"
 	Status          string    `json:"status,omitempty"` // "alive" or "exited"
 	CWD             string    `json:"cwd"`
-	TerminalID      string    `json:"terminal_id,omitempty"` // hc terminal address/name
-	SessionID       string    `json:"session_id,omitempty"`  // CLI session/conversation/thread ID
+	TerminalID      string    `json:"terminal_id,omitempty"`      // hc terminal address/name
+	SessionID       string    `json:"session_id,omitempty"`       // CLI session/conversation/thread ID
+	TranscriptPath  string    `json:"transcript_path,omitempty"`  // structured JSONL transcript file (pi/claude on hc)
 	WorktreePath    string    `json:"worktree_path,omitempty"`
 	WorktreeBranch  string    `json:"worktree_branch,omitempty"`
 	WorktreeRepo    string    `json:"worktree_repo,omitempty"`
@@ -40,21 +42,62 @@ type Store struct {
 	Sessions map[string]*Session `json:"sessions"`
 }
 
-// Path returns ~/.local/state/relay/sessions.json.
-func Path() (string, error) {
+// Dir returns ~/.local/state/relay.
+func Dir() (string, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(home, ".local", "state", "relay", "sessions.json"), nil
+	return filepath.Join(home, ".local", "state", "relay"), nil
 }
 
-// Load reads the session store from disk.
-func Load() (*Store, error) {
+// Path returns ~/.local/state/relay/sessions.json.
+func Path() (string, error) {
+	dir, err := Dir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, "sessions.json"), nil
+}
+
+// TranscriptsDir returns ~/.local/state/relay/transcripts.
+func TranscriptsDir() (string, error) {
+	dir, err := Dir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, "transcripts"), nil
+}
+
+func withLock(shared bool, fn func(p string) error) error {
 	p, err := Path()
 	if err != nil {
-		return nil, err
+		return err
 	}
+	dir := filepath.Dir(p)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	lockPath := filepath.Join(dir, "sessions.lock")
+	lf, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		return fmt.Errorf("open state lock %s: %w", lockPath, err)
+	}
+	defer func() { _ = lf.Close() }()
+
+	mode := syscall.LOCK_EX
+	if shared {
+		mode = syscall.LOCK_SH
+	}
+	if err := syscall.Flock(int(lf.Fd()), mode); err != nil {
+		return fmt.Errorf("flock %s: %w", lockPath, err)
+	}
+	defer func() { _ = syscall.Flock(int(lf.Fd()), syscall.LOCK_UN) }()
+
+	return fn(p)
+}
+
+func loadUnlocked(p string) (*Store, error) {
 	data, err := os.ReadFile(p)
 	if os.IsNotExist(err) {
 		return &Store{Sessions: map[string]*Session{}}, nil
@@ -72,13 +115,9 @@ func Load() (*Store, error) {
 	return &st, nil
 }
 
-// Save writes the session store atomically.
-func Save(st *Store) error {
-	p, err := Path()
-	if err != nil {
-		return err
-	}
-	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+func saveUnlocked(p string, st *Store) error {
+	dir := filepath.Dir(p)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
 	data, err := json.MarshalIndent(st, "", "  ")
@@ -86,11 +125,63 @@ func Save(st *Store) error {
 		return err
 	}
 	data = append(data, '\n')
-	tmp := p + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+
+	tmp, err := os.CreateTemp(dir, "sessions-*.tmp")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, p)
+	tmpName := tmp.Name()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Chmod(0o644); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := os.Rename(tmpName, p); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	return nil
+}
+
+// Load reads the session store from disk under a shared file lock.
+func Load() (*Store, error) {
+	var st *Store
+	err := withLock(true, func(p string) error {
+		var loadErr error
+		st, loadErr = loadUnlocked(p)
+		return loadErr
+	})
+	return st, err
+}
+
+// Save writes the session store atomically under an exclusive file lock.
+func Save(st *Store) error {
+	return withLock(false, func(p string) error {
+		return saveUnlocked(p, st)
+	})
+}
+
+// Update performs an atomic locked read-modify-write on the session store.
+func Update(fn func(st *Store) error) error {
+	return withLock(false, func(p string) error {
+		st, err := loadUnlocked(p)
+		if err != nil {
+			return err
+		}
+		if err := fn(st); err != nil {
+			return err
+		}
+		return saveUnlocked(p, st)
+	})
 }
 
 // List returns sessions sorted by creation time (newest first).
@@ -105,14 +196,23 @@ func (s *Store) List() []*Session {
 	return out
 }
 
-// Put inserts or updates a session and persists the store.
+// Put inserts or updates a session atomically under an exclusive lock.
 func Put(sess *Session) error {
-	st, err := Load()
-	if err != nil {
-		return err
-	}
-	st.Sessions[sess.Name] = sess
-	return Save(st)
+	return Update(func(st *Store) error {
+		st.Sessions[sess.Name] = sess
+		return nil
+	})
+}
+
+// PutNew atomically verifies the session name is not already taken and inserts it.
+func PutNew(sess *Session) error {
+	return Update(func(st *Store) error {
+		if _, exists := st.Sessions[sess.Name]; exists {
+			return fmt.Errorf("session %q already exists (use `relay send %s ...` to continue it, or `relay kill %s` first)", sess.Name, sess.Name, sess.Name)
+		}
+		st.Sessions[sess.Name] = sess
+		return nil
+	})
 }
 
 // Get retrieves a session by name.
@@ -128,12 +228,10 @@ func Get(name string) (*Session, error) {
 	return sess, nil
 }
 
-// Delete removes a session from disk.
+// Delete removes a session from disk atomically.
 func Delete(name string) error {
-	st, err := Load()
-	if err != nil {
-		return err
-	}
-	delete(st.Sessions, name)
-	return Save(st)
+	return Update(func(st *Store) error {
+		delete(st.Sessions, name)
+		return nil
+	})
 }

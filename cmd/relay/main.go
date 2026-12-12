@@ -82,6 +82,22 @@ func isStdinTTY() bool {
 	return fi.Mode()&os.ModeCharDevice != 0
 }
 
+func prependContextFile(prompt, path string) (string, error) {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return prompt, nil
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", fmt.Errorf("read --context-file %s: %w", path, err)
+	}
+	ctxText := strings.TrimSpace(string(data))
+	if ctxText == "" {
+		return prompt, nil
+	}
+	return fmt.Sprintf("<context file=%q>\n%s\n</context>\n\n%s", path, ctxText, prompt), nil
+}
+
 func resolvePrompt(args []string, useStdin bool, stdin io.Reader, isTTY func() bool) (string, error) {
 	readFromStdin := useStdin || (len(args) == 1 && args[0] == "-") || (len(args) == 0 && !isTTY())
 	var raw string
@@ -120,8 +136,10 @@ func cmdSpawn(cfg *config.Config, args []string) error {
 	fs.StringVar(cwdFlag, "C", "", "Working directory")
 	backendFlag := fs.String("backend", "auto", "Backend: auto, hc, or headless")
 	fs.StringVar(backendFlag, "b", "auto", "Backend: auto, hc, or headless")
-	bgFlag := fs.Bool("bg", false, "Run in background without waiting for first turn (hc)")
+	bgFlag := fs.Bool("bg", false, "Run in background without waiting for first turn (hc only)")
 	worktreeFlag := fs.Bool("worktree", false, "Create an isolated git worktree for this session")
+	contextFileFlag := fs.String("context-file", "", "Prepend a context/brief file to the prompt")
+	fs.StringVar(contextFileFlag, "f", "", "Prepend a context/brief file to the prompt")
 	timeoutFlag := fs.Int("timeout", 0, "Timeout in seconds")
 	fs.IntVar(timeoutFlag, "t", 0, "Timeout in seconds")
 	stdinFlag := fs.Bool("stdin", false, "Read prompt from stdin")
@@ -148,6 +166,10 @@ func cmdSpawn(cfg *config.Config, args []string) error {
 		return err
 	}
 	prompt, err := resolvePrompt(rest, *stdinFlag, os.Stdin, isStdinTTY)
+	if err != nil {
+		return err
+	}
+	prompt, err = prependContextFile(prompt, *contextFileFlag)
 	if err != nil {
 		return err
 	}
@@ -195,7 +217,9 @@ func cmdSend(cfg *config.Config, args []string) error {
 
 	fs := flag.NewFlagSet("send", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
-	bgFlag := fs.Bool("bg", false, "Send without waiting for reply (hc)")
+	bgFlag := fs.Bool("bg", false, "Send without waiting for reply (hc only)")
+	contextFileFlag := fs.String("context-file", "", "Prepend a context/brief file to the prompt")
+	fs.StringVar(contextFileFlag, "f", "", "Prepend a context/brief file to the prompt")
 	timeoutFlag := fs.Int("timeout", 0, "Timeout in seconds")
 	fs.IntVar(timeoutFlag, "t", 0, "Timeout in seconds")
 	stdinFlag := fs.Bool("stdin", false, "Read prompt from stdin")
@@ -214,6 +238,10 @@ func cmdSend(cfg *config.Config, args []string) error {
 	}
 
 	prompt, err := resolvePrompt(rest, *stdinFlag, os.Stdin, isStdinTTY)
+	if err != nil {
+		return err
+	}
+	prompt, err = prependContextFile(prompt, *contextFileFlag)
 	if err != nil {
 		return err
 	}
@@ -834,14 +862,16 @@ Spawn flags:
   -n, --name <name>        Custom session name
   -C, --cwd <dir>          Working directory
   -b, --backend <mode>     Backend: auto, hc, or headless (default: auto)
-      --bg                 Return immediately without waiting (hc)
-      --worktree           Create an isolated git worktree for this session
+      --bg                 Return immediately without waiting (hc backend only)
+      --worktree           Create an isolated git worktree (requires ≥1 commit)
+  -f, --context-file <p>   Prepend a context/brief file to the prompt
   -t, --timeout <sec>      Turn timeout in seconds
       --stdin              Read prompt from stdin (also supports '-' or piped stdin)
       --json               Output JSON
 
 Send flags:
-      --bg                 Return immediately without waiting (hc)
+      --bg                 Return immediately without waiting (hc backend only)
+  -f, --context-file <p>   Prepend a context/brief file to the prompt
   -t, --timeout <sec>      Turn timeout in seconds
       --stdin              Read prompt from stdin (also supports '-' or piped stdin)
       --json               Output JSON

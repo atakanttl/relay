@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"os/exec"
 	"strings"
 	"time"
@@ -19,37 +20,43 @@ type turnUsage struct {
 }
 
 func spawnHeadless(brandCfg config.BrandConfig, opts SpawnOpts) (*TurnResult, error) {
+	now := time.Now()
+	sess := &state.Session{
+		Name:           opts.Name,
+		Brand:          opts.Brand,
+		Model:          opts.Model,
+		Effort:         opts.Effort,
+		Backend:        "headless",
+		Status:         "alive",
+		CWD:            opts.CWD,
+		WorktreePath:   opts.worktreePath,
+		WorktreeBranch: opts.worktreeBranch,
+		WorktreeRepo:   opts.worktreeRepo,
+		Turns:          1,
+		CreatedAt:      now,
+		LastTurnAt:     now,
+		LastPrompt:     opts.Prompt,
+	}
+	if err := state.PutNew(sess); err != nil {
+		return nil, err
+	}
+
 	start := time.Now()
-	sessionID, text, usage, err := runHeadlessTurn(brandCfg, opts.Brand, opts.Model, opts.Effort, opts.CWD, "", opts.Prompt, opts.Timeout)
+	sessionID, text, usage, err := runHeadlessTurn(brandCfg, opts.Brand, opts.Model, opts.Effort, opts.CWD, "", opts.Prompt, opts.Timeout, opts.nextDepth)
 	if err != nil {
+		_ = state.Delete(opts.Name)
 		return nil, err
 	}
 	dur := time.Since(start).Milliseconds()
 
-	now := time.Now()
-	sess := &state.Session{
-		Name:            opts.Name,
-		Brand:           opts.Brand,
-		Model:           opts.Model,
-		Effort:          opts.Effort,
-		Backend:         "headless",
-		Status:          "alive",
-		CWD:             opts.CWD,
-		SessionID:       sessionID,
-		WorktreePath:    opts.worktreePath,
-		WorktreeBranch:  opts.worktreeBranch,
-		WorktreeRepo:    opts.worktreeRepo,
-		Turns:           1,
-		CreatedAt:       now,
-		LastTurnAt:      now,
-		LastPrompt:      opts.Prompt,
-		LastOutput:      text,
-		LastDurationMs:  dur,
-		TotalDurationMs: dur,
-		InputTokens:     usage.InputTokens,
-		OutputTokens:    usage.OutputTokens,
-		CostUSD:         usage.CostUSD,
-	}
+	sess.SessionID = sessionID
+	sess.LastTurnAt = time.Now()
+	sess.LastOutput = text
+	sess.LastDurationMs = dur
+	sess.TotalDurationMs = dur
+	sess.InputTokens = usage.InputTokens
+	sess.OutputTokens = usage.OutputTokens
+	sess.CostUSD = usage.CostUSD
 	if err := state.Put(sess); err != nil {
 		return nil, err
 	}
@@ -64,8 +71,12 @@ func sendHeadless(brandCfg config.BrandConfig, sess *state.Session, opts SendOpt
 	if sess.SessionID == "" {
 		return nil, fmt.Errorf("session %q has no stored headless session ID to resume", sess.Name)
 	}
+	nextDepth, _ := checkAndNextRelayDepth()
+	if nextDepth <= 0 {
+		nextDepth = 1
+	}
 	start := time.Now()
-	sessionID, text, usage, err := runHeadlessTurn(brandCfg, sess.Brand, sess.Model, sess.Effort, sess.CWD, sess.SessionID, opts.Prompt, opts.Timeout)
+	sessionID, text, usage, err := runHeadlessTurn(brandCfg, sess.Brand, sess.Model, sess.Effort, sess.CWD, sess.SessionID, opts.Prompt, opts.Timeout, nextDepth)
 	if err != nil {
 		return nil, err
 	}
@@ -93,7 +104,7 @@ func sendHeadless(brandCfg config.BrandConfig, sess *state.Session, opts SendOpt
 	}, nil
 }
 
-func runHeadlessTurn(brandCfg config.BrandConfig, brand, model, effort, cwd, resumeID, prompt string, timeoutSec int) (sessionID string, text string, usage turnUsage, err error) {
+func runHeadlessTurn(brandCfg config.BrandConfig, brand, model, effort, cwd, resumeID, prompt string, timeoutSec, nextDepth int) (sessionID string, text string, usage turnUsage, err error) {
 	ctx := context.Background()
 	var cancel context.CancelFunc
 	if timeoutSec > 0 {
@@ -103,6 +114,7 @@ func runHeadlessTurn(brandCfg config.BrandConfig, brand, model, effort, cwd, res
 
 	bin := brandCfg.Command
 	var args []string
+	var stdinData string
 
 	switch brand {
 	case "pi":
@@ -123,27 +135,31 @@ func runHeadlessTurn(brandCfg config.BrandConfig, brand, model, effort, cwd, res
 			if effort != "" {
 				args = append(args, "-c", fmt.Sprintf("model_reasoning_effort=%q", effort))
 			}
-			args = append(args, "--approve-for-me", "--skip-git-repo-check", "-C", cwd, prompt)
+			args = append(args, "--approve-for-me", "--skip-git-repo-check", "-C", cwd, "-")
+			stdinData = prompt
 		} else {
+			// Note: `codex exec resume` rejects --approve-for-me on the CLI; it inherits
+			// approval/sandbox policy from the resumed thread.
 			args = []string{"exec", "resume", "--json", "-m", model}
 			if effort != "" {
 				args = append(args, "-c", fmt.Sprintf("model_reasoning_effort=%q", effort))
 			}
-			args = append(args, "--skip-git-repo-check", resumeID, prompt)
+			args = append(args, "--skip-git-repo-check", resumeID, "-")
+			stdinData = prompt
 		}
 
 	case "claude":
-		args = []string{"-p", "--output-format", "json", "--model", model}
+		args = []string{"-p", "--output-format", "json", "--permission-mode", "acceptEdits", "--model", model}
 		if effort != "" {
 			args = append(args, "--effort", effort)
 		}
 		if resumeID != "" {
 			args = append(args, "--resume", resumeID)
 		}
-		args = append(args, prompt)
+		stdinData = prompt
 
 	case "agy":
-		args = []string{"-p", "--output-format", "json", "--model", model}
+		args = []string{"-p", "--output-format", "json", "--mode", "accept-edits", "--model", model}
 		if effort != "" {
 			args = append(args, "--effort", effort)
 		}
@@ -169,6 +185,12 @@ func runHeadlessTurn(brandCfg config.BrandConfig, brand, model, effort, cwd, res
 
 	cmd := exec.CommandContext(ctx, bin, args...)
 	cmd.Dir = cwd
+	if stdinData != "" {
+		cmd.Stdin = strings.NewReader(stdinData)
+	}
+	if nextDepth > 0 {
+		cmd.Env = append(os.Environ(), fmt.Sprintf("RELAY_DEPTH=%d", nextDepth))
+	}
 	rawOut, runErr := cmd.CombinedOutput()
 	outStr := strings.TrimSpace(string(rawOut))
 	if runErr != nil {

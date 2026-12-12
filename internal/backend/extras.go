@@ -89,11 +89,6 @@ func reconcileStore(st *state.Store, terminals []hcTerminal, hcOK bool) {
 
 // Reconcile checks live hc terminals and updates each session's Status ("alive" or "exited").
 func Reconcile() ([]*state.Session, error) {
-	st, err := state.Load()
-	if err != nil {
-		return nil, err
-	}
-
 	var terminals []hcTerminal
 	var hcOK bool
 	if _, lookErr := exec.LookPath("hc"); lookErr == nil {
@@ -105,11 +100,16 @@ func Reconcile() ([]*state.Session, error) {
 		}
 	}
 
-	reconcileStore(st, terminals, hcOK)
-	if err := state.Save(st); err != nil {
+	var list []*state.Session
+	err := state.Update(func(st *state.Store) error {
+		reconcileStore(st, terminals, hcOK)
+		list = st.List()
+		return nil
+	})
+	if err != nil {
 		return nil, err
 	}
-	return st.List(), nil
+	return list, nil
 }
 
 // Prune reconciles sessions and removes all exited sessions from state, returning their names.
@@ -185,33 +185,30 @@ func WaitAll(cfg *config.Config, timeout int) ([]*TurnResult, error) {
 		return nil, fmt.Errorf("hc wait --children all failed: %w\n%s", err, strings.TrimSpace(string(out)))
 	}
 
-	st, err := state.Load()
-	if err != nil {
-		return nil, err
-	}
-
 	var results []*TurnResult
 	now := time.Now()
-	for _, sess := range st.List() {
-		if sess.Backend != "hc" || sess.Status == "exited" || sess.TerminalID == "" {
-			continue
+	err = state.Update(func(st *state.Store) error {
+		for _, sess := range st.List() {
+			if sess.Backend != "hc" || sess.Status == "exited" || sess.TerminalID == "" {
+				continue
+			}
+			reply, capErr := captureHCReply(sess)
+			if capErr != nil {
+				continue
+			}
+			if reply != sess.LastOutput {
+				sess.LastTurnAt = now
+			}
+			sess.LastOutput = reply
+			sess.Status = "alive"
+			results = append(results, &TurnResult{
+				Session: sess,
+				Output:  reply,
+			})
 		}
-		screen, err := readHC(sess.TerminalID, 120)
-		if err != nil {
-			continue
-		}
-		reply := extractLatestReply(sess.Brand, screen, sess.LastPrompt)
-		sess.LastOutput = reply
-		sess.LastTurnAt = now
-		sess.Status = "alive"
-		updatePiFooterStats(sess, screen)
-		results = append(results, &TurnResult{
-			Session: sess,
-			Output:  reply,
-		})
-	}
-
-	if err := state.Save(st); err != nil {
+		return nil
+	})
+	if err != nil {
 		return results, err
 	}
 	return results, nil
@@ -292,11 +289,6 @@ func WaitAny(cfg *config.Config, timeout int) ([]*TurnResult, error) {
 		return nil, fmt.Errorf("hc wait --children any failed: %w\n%s", err, strings.TrimSpace(string(out)))
 	}
 
-	st, err := state.Load()
-	if err != nil {
-		return nil, err
-	}
-
 	targets := parseHCWaitAnyTargets(out)
 	targetSet := make(map[string]bool, len(targets))
 	for _, t := range targets {
@@ -305,29 +297,31 @@ func WaitAny(cfg *config.Config, timeout int) ([]*TurnResult, error) {
 
 	var results []*TurnResult
 	now := time.Now()
-	for _, sess := range st.List() {
-		if sess.Backend != "hc" || sess.Status == "exited" || sess.TerminalID == "" {
-			continue
+	err = state.Update(func(st *state.Store) error {
+		for _, sess := range st.List() {
+			if sess.Backend != "hc" || sess.Status == "exited" || sess.TerminalID == "" {
+				continue
+			}
+			if len(targetSet) > 0 && !targetSet[sess.TerminalID] && !targetSet[sess.Name] {
+				continue
+			}
+			reply, capErr := captureHCReply(sess)
+			if capErr != nil {
+				continue
+			}
+			if reply != sess.LastOutput {
+				sess.LastTurnAt = now
+			}
+			sess.LastOutput = reply
+			sess.Status = "alive"
+			results = append(results, &TurnResult{
+				Session: sess,
+				Output:  reply,
+			})
 		}
-		if len(targetSet) > 0 && !targetSet[sess.TerminalID] && !targetSet[sess.Name] {
-			continue
-		}
-		screen, err := readHC(sess.TerminalID, 120)
-		if err != nil {
-			continue
-		}
-		reply := extractLatestReply(sess.Brand, screen, sess.LastPrompt)
-		sess.LastOutput = reply
-		sess.LastTurnAt = now
-		sess.Status = "alive"
-		updatePiFooterStats(sess, screen)
-		results = append(results, &TurnResult{
-			Session: sess,
-			Output:  reply,
-		})
-	}
-
-	if err := state.Save(st); err != nil {
+		return nil
+	})
+	if err != nil {
 		return results, err
 	}
 	return results, nil
@@ -366,6 +360,9 @@ func KillWithInfo(name string) (*KillResult, error) {
 	}
 	if sess.Backend == "hc" && sess.TerminalID != "" {
 		_ = killHC(sess.TerminalID)
+	}
+	if sess.TranscriptPath != "" {
+		_ = os.Remove(sess.TranscriptPath)
 	}
 	if err := state.Delete(name); err != nil {
 		return nil, err
