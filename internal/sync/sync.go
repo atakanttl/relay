@@ -12,7 +12,7 @@ import (
 	"strings"
 	"time"
 
-	"relay/internal/config"
+	"github.com/atakanttl/relay/internal/config"
 )
 
 // BrandResult describes what sync discovered for a single brand.

@@ -11,8 +11,8 @@ import (
 	"strings"
 	"time"
 
-	"relay/internal/config"
-	"relay/internal/state"
+	"github.com/atakanttl/relay/internal/config"
+	"github.com/atakanttl/relay/internal/state"
 )
 
 // KillResult summarizes terminating a session (including optional worktree disposition).

@@ -1,4 +1,4 @@
-module relay
+module github.com/atakanttl/relay
 
 go 1.27.5
 

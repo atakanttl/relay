@@ -6,8 +6,8 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 
-	"relay/internal/config"
-	"relay/internal/state"
+	"github.com/atakanttl/relay/internal/config"
+	"github.com/atakanttl/relay/internal/state"
 )
 
 func TestViewSessionsStatusStatsAndWorktree(t *testing.T) {

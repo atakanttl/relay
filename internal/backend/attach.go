@@ -15,8 +15,8 @@ import (
 	"github.com/charmbracelet/x/term"
 	"github.com/creack/pty"
 
-	"relay/internal/config"
-	"relay/internal/state"
+	"github.com/atakanttl/relay/internal/config"
+	"github.com/atakanttl/relay/internal/state"
 )
 
 const (

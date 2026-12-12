@@ -12,19 +12,18 @@ func TestExtractLatestReplyPi(t *testing.T) {
 
  <hc from="t1c0">how are you</hc>
 
- I'm doing well, thanks for asking. How can I help you with the code in /Users/atakantatli/code/rig?
+ I'm doing well, thanks for asking. How can I help you with the code in /tmp/project?
 
 ─────────────────────────────────────────────────────────────────────────────────────────
 
 ─────────────────────────────────────────────────────────────────────────────────────────
-~/code/rig (main)
+~/code/project (main)
 ↑8 ↓44 R11k W117 CH99.5% $0.000 (sub) 0.5%/1.0M (auto) (anthropic) claude-haiku-5-5 • medium`
 
 	got := extractLatestReply("pi", screen, "how are you")
-	want := " I'm doing well, thanks for asking. How can I help you with the code in /Users/atakantatli/code/rig?"
-	// cleanScreenOutput trims leading/trailing whitespace on the joined block.
-	if got != "I'm doing well, thanks for asking. How can I help you with the code in /Users/atakantatli/code/rig?" {
-		t.Fatalf("got %q, want trimmed reply (not %q)", got, want)
+	want := "I'm doing well, thanks for asking. How can I help you with the code in /tmp/project?"
+	if got != want {
+		t.Fatalf("got %q, want %q", got, want)
 	}
 }
 

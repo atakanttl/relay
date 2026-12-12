@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"relay/internal/state"
+	"github.com/atakanttl/relay/internal/state"
 )
 
 func TestParseHCLsJSON(t *testing.T) {

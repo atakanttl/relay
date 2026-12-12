@@ -12,11 +12,11 @@ import (
 	"strings"
 	"time"
 
-	"relay/internal/backend"
-	"relay/internal/config"
-	"relay/internal/state"
-	modelsync "relay/internal/sync"
-	"relay/internal/tui"
+	"github.com/atakanttl/relay/internal/backend"
+	"github.com/atakanttl/relay/internal/config"
+	"github.com/atakanttl/relay/internal/state"
+	modelsync "github.com/atakanttl/relay/internal/sync"
+	"github.com/atakanttl/relay/internal/tui"
 )
 
 func main() {

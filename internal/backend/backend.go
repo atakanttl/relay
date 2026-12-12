@@ -12,8 +12,8 @@ import (
 	"strings"
 	"time"
 
-	"relay/internal/config"
-	"relay/internal/state"
+	"github.com/atakanttl/relay/internal/config"
+	"github.com/atakanttl/relay/internal/state"
 )
 
 const defaultMaxRelayDepth = 2

@@ -9,7 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"relay/internal/state"
+	"github.com/atakanttl/relay/internal/state"
 )
 
 func newUUIDv4() string {

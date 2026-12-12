@@ -11,10 +11,10 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 
-	"relay/internal/backend"
-	"relay/internal/config"
-	"relay/internal/state"
-	modelsync "relay/internal/sync"
+	"github.com/atakanttl/relay/internal/backend"
+	"github.com/atakanttl/relay/internal/config"
+	"github.com/atakanttl/relay/internal/state"
+	modelsync "github.com/atakanttl/relay/internal/sync"
 )
 
 type tab int
