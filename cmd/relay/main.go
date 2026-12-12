@@ -100,6 +100,12 @@ func resolvePrompt(args []string, useStdin bool, stdin io.Reader, isTTY func() b
 }
 
 func cmdSpawn(cfg *config.Config, args []string) error {
+	var brandArg string
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		brandArg = args[0]
+		args = args[1:]
+	}
+
 	fs := flag.NewFlagSet("spawn", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	modelFlag := fs.String("model", "", "Model ID or alias")
@@ -123,11 +129,15 @@ func cmdSpawn(cfg *config.Config, args []string) error {
 		return err
 	}
 	rest := fs.Args()
-	if len(rest) < 1 {
-		return fmt.Errorf("usage: relay spawn [flags] <brand> [prompt...]")
+	if brandArg == "" {
+		if len(rest) < 1 {
+			return fmt.Errorf("usage: relay spawn <brand> [flags] [prompt...]")
+		}
+		brandArg = rest[0]
+		rest = rest[1:]
 	}
 
-	brand, err := config.NormalizeBrand(rest[0])
+	brand, err := config.NormalizeBrand(brandArg)
 	if err != nil {
 		return err
 	}
@@ -135,7 +145,7 @@ func cmdSpawn(cfg *config.Config, args []string) error {
 	if err != nil {
 		return err
 	}
-	prompt, err := resolvePrompt(rest[1:], *stdinFlag, os.Stdin, isStdinTTY)
+	prompt, err := resolvePrompt(rest, *stdinFlag, os.Stdin, isStdinTTY)
 	if err != nil {
 		return err
 	}
@@ -164,6 +174,12 @@ func cmdSpawn(cfg *config.Config, args []string) error {
 }
 
 func cmdSend(cfg *config.Config, args []string) error {
+	var name string
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		name = args[0]
+		args = args[1:]
+	}
+
 	fs := flag.NewFlagSet("send", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	bgFlag := fs.Bool("bg", false, "Send without waiting for reply (hc)")
@@ -176,12 +192,15 @@ func cmdSend(cfg *config.Config, args []string) error {
 		return err
 	}
 	rest := fs.Args()
-	if len(rest) < 1 {
-		return fmt.Errorf("usage: relay send [flags] <name> [prompt...]")
+	if name == "" {
+		if len(rest) < 1 {
+			return fmt.Errorf("usage: relay send <name> [flags] [prompt...]")
+		}
+		name = rest[0]
+		rest = rest[1:]
 	}
 
-	name := rest[0]
-	prompt, err := resolvePrompt(rest[1:], *stdinFlag, os.Stdin, isStdinTTY)
+	prompt, err := resolvePrompt(rest, *stdinFlag, os.Stdin, isStdinTTY)
 	if err != nil {
 		return err
 	}
@@ -204,6 +223,12 @@ func cmdSend(cfg *config.Config, args []string) error {
 }
 
 func cmdWait(cfg *config.Config, args []string) error {
+	var name string
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		name = args[0]
+		args = args[1:]
+	}
+
 	fs := flag.NewFlagSet("wait", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	allFlag := fs.Bool("all", false, "Wait for all active sessions")
@@ -262,10 +287,13 @@ func cmdWait(cfg *config.Config, args []string) error {
 	}
 
 	rest := fs.Args()
-	if len(rest) < 1 {
-		return fmt.Errorf("usage: relay wait [flags] <name> | --all | --any")
+	if name == "" {
+		if len(rest) < 1 {
+			return fmt.Errorf("usage: relay wait [flags] <name> | --all | --any")
+		}
+		name = rest[0]
 	}
-	out, sess, err := backend.Wait(cfg, rest[0], *timeoutFlag)
+	out, sess, err := backend.Wait(cfg, name, *timeoutFlag)
 	if err != nil {
 		return err
 	}
@@ -281,6 +309,12 @@ func cmdWait(cfg *config.Config, args []string) error {
 }
 
 func cmdRead(args []string) error {
+	var name string
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		name = args[0]
+		args = args[1:]
+	}
+
 	fs := flag.NewFlagSet("read", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	linesFlag := fs.Int("lines", 100, "Number of lines to read")
@@ -292,10 +326,12 @@ func cmdRead(args []string) error {
 		return err
 	}
 	rest := fs.Args()
-	if len(rest) < 1 {
-		return fmt.Errorf("usage: relay read [flags] <name>")
+	if name == "" {
+		if len(rest) < 1 {
+			return fmt.Errorf("usage: relay read <name> [flags]")
+		}
+		name = rest[0]
 	}
-	name := rest[0]
 
 	if *rawFlag {
 		sess, err := state.Get(name)

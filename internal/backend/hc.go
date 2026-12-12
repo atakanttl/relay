@@ -222,7 +222,7 @@ func hcSendText(termID, text string, wait bool, timeout int) error {
 			args = append(args, "--timeout", strconv.Itoa(timeout))
 		}
 	}
-	args = append(args, termID, text)
+	args = append(args, "--", termID, text)
 	out, err := exec.Command("hc", args...).CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("hc send failed: %w\n%s", err, strings.TrimSpace(string(out)))
