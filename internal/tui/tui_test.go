@@ -48,8 +48,8 @@ func TestViewSessionsStatusStatsAndWorktree(t *testing.T) {
 		"tok:500/120",
 		"$0.012",
 		"wt:relay/pi-1234",
-		"a attach",
-		"p prune",
+		"attach",
+		"prune",
 	} {
 		if !strings.Contains(view, want) {
 			t.Errorf("expected view to contain %q\nview:\n%s", want, view)

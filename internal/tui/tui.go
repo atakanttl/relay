@@ -53,63 +53,143 @@ type listItem struct {
 }
 
 var (
-	colorMauve   = lipgloss.Color("#cba6f7")
-	colorBlue    = lipgloss.Color("#89b4fa")
-	colorGreen   = lipgloss.Color("#a6e3a1")
-	colorPeach   = lipgloss.Color("#fab387")
-	colorRed     = lipgloss.Color("#f38ba8")
-	colorText    = lipgloss.Color("#cdd6f4")
-	colorSubtext = lipgloss.Color("#a6adc8")
-	colorSurface = lipgloss.Color("#313244")
-	colorOverlay = lipgloss.Color("#6c7086")
+	// Catppuccin Mocha palette
+	colorBase     = lipgloss.Color("#1e1e2e")
+	colorMantle   = lipgloss.Color("#181825")
+	colorSurface0 = lipgloss.Color("#313244")
+	colorSurface1 = lipgloss.Color("#45475a")
+	colorOverlay0 = lipgloss.Color("#6c7086")
+	colorOverlay1 = lipgloss.Color("#7f849c")
+	colorSubtext  = lipgloss.Color("#a6adc8")
+	colorText     = lipgloss.Color("#cdd6f4")
+	colorMauve    = lipgloss.Color("#cba6f7")
+	colorBlue     = lipgloss.Color("#89b4fa")
+	colorSky      = lipgloss.Color("#89dceb")
+	colorTeal     = lipgloss.Color("#94e2d5")
+	colorGreen    = lipgloss.Color("#a6e3a1")
+	colorPeach    = lipgloss.Color("#fab387")
+	colorYellow   = lipgloss.Color("#f9e2af")
+	colorRed      = lipgloss.Color("#f38ba8")
+	colorLavender = lipgloss.Color("#b4befe")
 
-	titleStyle = lipgloss.NewStyle().
+	logoStyle = lipgloss.NewStyle().
 			Bold(true).
-			Foreground(colorMauve).
+			Foreground(colorBase).
+			Background(colorMauve).
 			Padding(0, 1)
 
 	activeTabStyle = lipgloss.NewStyle().
 			Bold(true).
-			Foreground(lipgloss.Color("#1e1e2e")).
-			Background(colorMauve).
+			Foreground(colorBase).
+			Background(colorBlue).
 			Padding(0, 2)
 
 	inactiveTabStyle = lipgloss.NewStyle().
 				Foreground(colorSubtext).
-				Background(colorSurface).
+				Background(colorSurface0).
 				Padding(0, 2)
+
+	backendBadgeHC = lipgloss.NewStyle().
+			Bold(true).
+			Foreground(colorBase).
+			Background(colorGreen).
+			Padding(0, 1)
+
+	backendBadgeHL = lipgloss.NewStyle().
+			Bold(true).
+			Foreground(colorBase).
+			Background(colorSky).
+			Padding(0, 1)
 
 	boxStyle = lipgloss.NewStyle().
 			Border(lipgloss.RoundedBorder()).
-			BorderForeground(colorOverlay).
-			Padding(1, 2)
+			BorderForeground(colorSurface1).
+			Padding(0, 2)
 
 	focusedBoxStyle = lipgloss.NewStyle().
 			Border(lipgloss.RoundedBorder()).
 			BorderForeground(colorMauve).
-			Padding(1, 2)
+			Padding(0, 2)
 
 	selectedRowStyle = lipgloss.NewStyle().
 				Bold(true).
 				Foreground(colorGreen)
 
+	activeRowBgStyle = lipgloss.NewStyle().
+				Background(colorSurface0).
+				Foreground(colorText).
+				Bold(true)
+
 	dimStyle = lipgloss.NewStyle().
 			Foreground(colorSubtext)
+
+	mutedStyle = lipgloss.NewStyle().
+			Foreground(colorOverlay0)
 
 	accentStyle = lipgloss.NewStyle().
 			Foreground(colorBlue).
 			Bold(true)
 
+	sectionStyle = lipgloss.NewStyle().
+			Foreground(colorLavender).
+			Bold(true)
+
 	warnStyle = lipgloss.NewStyle().
-			Foreground(colorPeach)
+			Foreground(colorPeach).
+			Bold(true)
 
 	errStyle = lipgloss.NewStyle().
+			Foreground(colorRed).
+			Bold(true)
+
+	effortActivePill = lipgloss.NewStyle().
+				Bold(true).
+				Foreground(colorBase).
+				Background(colorPeach).
+				Padding(0, 1)
+
+	effortIdlePill = lipgloss.NewStyle().
+			Foreground(colorSubtext).
+			Background(colorSurface0).
+			Padding(0, 1)
+
+	keycapStyle = lipgloss.NewStyle().
+			Bold(true).
+			Foreground(colorText).
+			Background(colorSurface0).
+			Padding(0, 1)
+
+	keyDescStyle = lipgloss.NewStyle().
+			Foreground(colorSubtext)
+
+	alivePillStyle = lipgloss.NewStyle().
+			Bold(true).
+			Foreground(colorGreen)
+
+	exitedPillStyle = lipgloss.NewStyle().
+			Bold(true).
 			Foreground(colorRed)
 
-	helpStyle = lipgloss.NewStyle().
-			Foreground(colorOverlay).
-			Padding(1, 1, 0, 1)
+	wtBadgeStyle = lipgloss.NewStyle().
+			Foreground(colorTeal)
 )
+
+func brandAccent(brand string) (string, lipgloss.Color) {
+	switch brand {
+	case "pi":
+		return "◆", colorMauve
+	case "codex":
+		return "◈", colorTeal
+	case "claude":
+		return "✦", colorPeach
+	case "agy":
+		return "✧", colorSky
+	case "opencode":
+		return "◇", colorLavender
+	default:
+		return "•", colorBlue
+	}
+}
 
 type Model struct {
 	cfg    *config.Config
@@ -561,115 +641,219 @@ func (m Model) handleSessionsKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-func (m Model) View() string {
-	var b strings.Builder
-
-	// Header + Tabs
-	t1 := inactiveTabStyle.Render("1  Models & Aliases")
-	t2 := inactiveTabStyle.Render(fmt.Sprintf("2  Sessions (%d)", len(m.sessions)))
-	if m.activeTab == tabModels {
-		t1 = activeTabStyle.Render("1  Models & Aliases")
-	} else {
-		t2 = activeTabStyle.Render(fmt.Sprintf("2  Sessions (%d)", len(m.sessions)))
+func (m Model) totalWidth() int {
+	if m.width <= 0 {
+		return 100
 	}
-	header := lipgloss.JoinHorizontal(lipgloss.Center,
-		titleStyle.Render("⚡ relay"),
+	w := m.width - 2
+	if w < 60 {
+		w = 60
+	}
+	if w > 140 {
+		w = 140
+	}
+	return w
+}
+
+func (m Model) bodyInnerHeight() int {
+	// Reserve: header(2) + status(1) + footer(2) + box borders(2) = 7 lines
+	if m.height <= 0 {
+		return 20
+	}
+	h := m.height - 7
+	if m.inputMode != inputNone {
+		h -= 4
+	}
+	if h < 6 {
+		h = 6
+	}
+	return h
+}
+
+func renderKeyHint(key, desc string) string {
+	return keycapStyle.Render(key) + " " + keyDescStyle.Render(desc)
+}
+
+func (m Model) viewHeader(totalW int) string {
+	liveCount := 0
+	for _, s := range m.sessions {
+		if s.Status != "exited" {
+			liveCount++
+		}
+	}
+
+	sessLabel := fmt.Sprintf("2 Sessions (%d)", len(m.sessions))
+	if liveCount > 0 && liveCount != len(m.sessions) {
+		sessLabel = fmt.Sprintf("2 Sessions (%d/%d)", liveCount, len(m.sessions))
+	}
+
+	t1 := inactiveTabStyle.Render("1 Models & Aliases")
+	t2 := inactiveTabStyle.Render(sessLabel)
+	if m.activeTab == tabModels {
+		t1 = activeTabStyle.Render("1 Models & Aliases")
+	} else {
+		t2 = activeTabStyle.Render(sessLabel)
+	}
+
+	left := lipgloss.JoinHorizontal(lipgloss.Center,
+		logoStyle.Render("⚡ relay"),
 		"  ",
 		t1,
 		" ",
 		t2,
 	)
-	b.WriteString(header + "\n\n")
 
-	if m.activeTab == tabModels {
-		b.WriteString(m.viewModels())
+	var badge string
+	if os.Getenv("HC_TERMINAL_ID") != "" {
+		badge = backendBadgeHC.Render("● hc")
 	} else {
-		b.WriteString(m.viewSessions())
+		badge = backendBadgeHL.Render("◎ headless")
 	}
 
+	gap := totalW - lipgloss.Width(left) - lipgloss.Width(badge)
+	if gap < 2 {
+		gap = 2
+	}
+	topLine := left + strings.Repeat(" ", gap) + badge
+	rule := mutedStyle.Render(strings.Repeat("─", totalW))
+	return topLine + "\n" + rule
+}
+
+func (m Model) View() string {
+	totalW := m.totalWidth()
+	var b strings.Builder
+
+	b.WriteString(m.viewHeader(totalW) + "\n")
+
+	if m.activeTab == tabModels {
+		b.WriteString(m.viewModels(totalW))
+	} else {
+		b.WriteString(m.viewSessions(totalW))
+	}
+
+	// Input dialog or status toast
 	if m.inputMode != inputNone {
-		b.WriteString("\n\n")
-		prompt := accentStyle.Render("› ") + m.inputBuf + "█"
-		b.WriteString(focusedBoxStyle.Render(m.statusMsg + "\n" + prompt))
+		b.WriteString("\n")
+		prompt := accentStyle.Render("› ") + lipgloss.NewStyle().Foreground(colorText).Bold(true).Render(m.inputBuf) + warnStyle.Render("█")
+		hint := mutedStyle.Render("enter save · esc cancel")
+		b.WriteString(focusedBoxStyle.Width(totalW - 2).Render(warnStyle.Render(m.statusMsg) + "  " + hint + "\n" + prompt))
 	} else if m.statusMsg != "" {
 		b.WriteString("\n")
 		if m.statusErr {
-			b.WriteString("  " + errStyle.Render("✗ "+m.statusMsg))
+			b.WriteString(" " + errStyle.Render("✗ "+m.statusMsg))
 		} else {
-			b.WriteString("  " + selectedRowStyle.Render("✓ "+m.statusMsg))
+			b.WriteString(" " + selectedRowStyle.Render("✓ "+m.statusMsg))
 		}
 	}
 
+	// Styled keycap footer
 	b.WriteString("\n")
 	if m.activeTab == tabModels {
-		b.WriteString(helpStyle.Render("↑/↓ move · ←/→ pane · enter default · e effort · m model · a alias · d del · s sync · tab sessions · q quit"))
+		hints := []string{
+			renderKeyHint("↑↓", "move"),
+			renderKeyHint("←→", "pane"),
+			renderKeyHint("↵", "default"),
+			renderKeyHint("e", "effort"),
+			renderKeyHint("m", "model"),
+			renderKeyHint("a", "alias"),
+			renderKeyHint("d", "del"),
+			renderKeyHint("s", "sync"),
+			renderKeyHint("tab", "sessions"),
+			renderKeyHint("q", "quit"),
+		}
+		b.WriteString(" " + strings.Join(hints, "  "))
 	} else {
-		attachHint := "a attach"
+		attachDesc := "attach"
 		if len(m.sessions) > 0 && m.sessionIdx < len(m.sessions) {
 			if m.sessions[m.sessionIdx].Backend == "hc" {
-				attachHint = "a attach (detach: ctrl+q)"
+				attachDesc = "attach (ctrl+q detach)"
 			} else {
-				attachHint = "a attach (exit: ctrl+d)"
+				attachDesc = "attach (ctrl+d exit)"
 			}
 		}
-		b.WriteString(helpStyle.Render("↑/↓ move · " + attachHint + " · x kill · p prune · K kill all · r refresh · tab models · q quit"))
+		hints := []string{
+			renderKeyHint("↑↓", "move"),
+			renderKeyHint("a", attachDesc),
+			renderKeyHint("x", "kill"),
+			renderKeyHint("p", "prune"),
+			renderKeyHint("K", "kill all"),
+			renderKeyHint("r", "refresh"),
+			renderKeyHint("tab", "models"),
+			renderKeyHint("q", "quit"),
+		}
+		b.WriteString(" " + strings.Join(hints, "  "))
 	}
 
 	return b.String()
 }
 
-func (m Model) viewModels() string {
-	leftWidth := 34
-	rightWidth := 56
-	if m.width > 0 {
-		if m.width < 96 {
-			leftWidth = 28
-			rightWidth = m.width - leftWidth - 7
-			if rightWidth < 30 {
-				rightWidth = 30
-			}
-		} else {
-			rightWidth = m.width - leftWidth - 10
-			if rightWidth > 80 {
-				rightWidth = 80
-			}
-		}
+func truncateText(s string, max int) string {
+	if max <= 3 {
+		return s
+	}
+	runes := []rune(s)
+	if len(runes) <= max {
+		return s
+	}
+	return string(runes[:max-1]) + "…"
+}
+
+func (m Model) viewModels(totalW int) string {
+	leftWidth := 32
+	if totalW < 84 {
+		leftWidth = 24
+	}
+	rightWidth := totalW - leftWidth - 5 // borders(4) + gap(1)
+	if rightWidth < 32 {
+		rightWidth = 32
 	}
 
-	// Keep the top header + tabs always visible even in small terminals.
-	// Overhead: header(2) + status(1) + help(2) + box border/padding(4) = 9 lines.
-	compact := m.height > 0 && m.height < 26
-	innerHeight := 16
-	if m.height > 0 {
-		innerHeight = m.height - 9
-		if innerHeight < 5 {
-			innerHeight = 5
-		}
-	}
+	innerH := m.bodyInnerHeight()
+	compact := innerH < 17
 
 	// Left pane: brands
 	var left strings.Builder
-	left.WriteString(accentStyle.Render("BRANDS") + "\n")
-	if !compact {
-		left.WriteString("\n")
+	leftTitle := sectionStyle.Render("BRANDS")
+	if m.focusPane == paneBrands {
+		leftTitle = lipgloss.NewStyle().Foreground(colorMauve).Bold(true).Render("● BRANDS")
 	}
+	left.WriteString(leftTitle + "\n")
+	if !compact {
+		left.WriteString(mutedStyle.Render(strings.Repeat("─", leftWidth-4)) + "\n")
+	}
+
+	maxModelLen := leftWidth - 7
 	for i, key := range m.brands {
 		br := m.cfg.Brands[key]
+		icon, col := brandAccent(key)
+		iconStyled := lipgloss.NewStyle().Foreground(col).Bold(true).Render(icon)
+
+		eff := m.cfg.ResolveEffort(key, br.Default, "")
+		effStr := ""
+		if eff != "" {
+			effStr = " " + warnStyle.Render("["+eff+"]")
+		}
+
+		isSel := i == m.brandIdx
 		cursor := "  "
-		name := key
-		if i == m.brandIdx {
-			cursor = "▸ "
-			name = selectedRowStyle.Render(key)
+		nameStr := lipgloss.NewStyle().Foreground(colorText).Render(key)
+		if isSel {
+			cursor = lipgloss.NewStyle().Foreground(col).Bold(true).Render("▸ ")
+			nameStr = lipgloss.NewStyle().Foreground(col).Bold(true).Render(key)
 		}
-		effort := ""
-		if eff := m.cfg.ResolveEffort(key, br.Default, ""); eff != "" {
-			effort = dimStyle.Render(" [" + eff + "]")
+
+		line1 := fmt.Sprintf("%s%s %s%s", cursor, iconStyled, nameStr, effStr)
+		if isSel && m.focusPane == paneBrands {
+			line1 = activeRowBgStyle.Width(leftWidth - 4).Render(line1)
 		}
-		if compact {
-			left.WriteString(fmt.Sprintf("%s%s%s\n", cursor, name, effort))
-		} else {
-			left.WriteString(fmt.Sprintf("%s%s%s\n", cursor, name, effort))
-			left.WriteString(fmt.Sprintf("  %s\n\n", dimStyle.Render(br.Default)))
+		left.WriteString(line1 + "\n")
+
+		if !compact {
+			defModel := truncateText(br.Default, maxModelLen)
+			left.WriteString("    " + dimStyle.Render(defModel) + "\n")
+			if i < len(m.brands)-1 {
+				left.WriteString("\n")
+			}
 		}
 	}
 
@@ -677,36 +861,50 @@ func (m Model) viewModels() string {
 	var right strings.Builder
 	key := m.currentBrandKey()
 	br := m.cfg.Brands[key]
-	right.WriteString(accentStyle.Render(strings.ToUpper(br.DisplayName)) + "\n")
-	if !compact {
-		right.WriteString(dimStyle.Render("cmd: "+br.Command) + "\n")
-	}
-
+	icon, col := brandAccent(key)
 	items := m.currentBrandItems()
+
 	activeModel := br.Default
 	if m.focusPane == paneItems && m.itemIdx < len(items) {
 		activeModel = items[m.itemIdx].value
 	}
-	if lvls := m.cfg.SupportedEfforts(key, activeModel); len(lvls) > 0 {
-		right.WriteString(dimStyle.Render("efforts: "+strings.Join(lvls, " · ")) + "\n")
-	} else {
-		right.WriteString(dimStyle.Render("efforts: none") + "\n")
-	}
-	if !compact {
-		right.WriteString("\n")
-	}
 
-	// Reserve lines for right-pane headers + optional ↑/↓ indicators + Models/Aliases labels.
-	headerLines := 4
-	if !compact {
-		headerLines = 6
+	// Title + position counter
+	brandTitle := lipgloss.NewStyle().Foreground(col).Bold(true).Render(icon + " " + br.DisplayName)
+	posBadge := mutedStyle.Render(fmt.Sprintf("%d models · %d aliases", len(br.Models), len(br.Aliases)))
+	if m.focusPane == paneItems && len(items) > 0 {
+		posBadge = mutedStyle.Render(fmt.Sprintf("%d/%d", m.itemIdx+1, len(items)))
 	}
-	maxVisible := innerHeight - headerLines
+	rightInnerW := rightWidth - 4
+	titleGap := rightInnerW - lipgloss.Width(brandTitle) - lipgloss.Width(posBadge)
+	if titleGap < 2 {
+		titleGap = 2
+	}
+	right.WriteString(brandTitle + strings.Repeat(" ", titleGap) + posBadge + "\n")
+
+	// Effort pill bar for the highlighted/default model
+	lvls := m.cfg.SupportedEfforts(key, activeModel)
+	curEff := m.cfg.ResolveEffort(key, activeModel, "")
+	if len(lvls) > 0 {
+		var pills []string
+		for _, lv := range lvls {
+			if lv == curEff {
+				pills = append(pills, effortActivePill.Render(lv))
+			} else {
+				pills = append(pills, effortIdlePill.Render(lv))
+			}
+		}
+		right.WriteString(dimStyle.Render("effort ") + strings.Join(pills, " ") + "\n")
+	} else {
+		right.WriteString(dimStyle.Render("effort ") + mutedStyle.Render("not supported for "+truncateText(activeModel, 24)) + "\n")
+	}
+	right.WriteString(mutedStyle.Render(strings.Repeat("─", rightInnerW)) + "\n")
+
+	// Calculate visible item window
+	headerLines := 5 // title + effort + rule + section header + scroll hint buffer
+	maxVisible := innerH - headerLines
 	if maxVisible < 3 {
 		maxVisible = 3
-	}
-	if maxVisible > 18 {
-		maxVisible = 18
 	}
 	start := 0
 	if m.focusPane == paneItems && m.itemIdx >= maxVisible {
@@ -716,8 +914,9 @@ func (m Model) viewModels() string {
 	if end > len(items) {
 		end = len(items)
 	}
+
 	if start > 0 {
-		right.WriteString(dimStyle.Render(fmt.Sprintf("  ↑ %d more above\n", start)))
+		right.WriteString(mutedStyle.Render(fmt.Sprintf("  ▲ %d more above", start)) + "\n")
 	}
 
 	shownModelsHeader := false
@@ -725,95 +924,159 @@ func (m Model) viewModels() string {
 	for i := start; i < end; i++ {
 		it := items[i]
 		if it.kind == itemModel && !shownModelsHeader {
-			right.WriteString(warnStyle.Render("Models") + "\n")
+			right.WriteString(sectionStyle.Render("Models") + "\n")
 			shownModelsHeader = true
 		}
 		if it.kind == itemAlias && !shownAliasesHeader {
 			if shownModelsHeader {
 				right.WriteString("\n")
 			}
-			right.WriteString(warnStyle.Render("Aliases") + "\n")
+			right.WriteString(sectionStyle.Render("Aliases") + "\n")
 			shownAliasesHeader = true
 		}
 
+		isFocusedItem := m.focusPane == paneItems && i == m.itemIdx
 		cursor := "  "
-		if m.focusPane == paneItems && i == m.itemIdx {
-			cursor = "▸ "
+		if isFocusedItem {
+			cursor = lipgloss.NewStyle().Foreground(colorMauve).Bold(true).Render("▸ ")
 		}
 
+		var row string
 		if it.kind == itemModel {
-			mark := "○ "
-			label := it.value
+			mark := mutedStyle.Render("○ ")
+			label := lipgloss.NewStyle().Foreground(colorText).Render(it.value)
 			if it.value == br.Default {
-				mark = "● "
-				label = selectedRowStyle.Render(it.value + " (default)")
-			} else if m.focusPane == paneItems && i == m.itemIdx {
-				label = lipgloss.NewStyle().Foreground(colorText).Bold(true).Render(it.value)
+				mark = alivePillStyle.Render("● ")
+				label = selectedRowStyle.Render(it.value) + " " + lipgloss.NewStyle().Foreground(colorGreen).Render("default")
 			}
 			effBadge := ""
 			if eff, explicit := m.cfg.HasModelEffort(key, it.value); explicit {
-				effBadge = warnStyle.Render(" [" + eff + "]")
+				effBadge = " " + warnStyle.Render("["+eff+"]")
 			} else if eff := m.cfg.ResolveEffort(key, it.value, ""); eff != "" {
-				effBadge = dimStyle.Render(" (" + eff + ")")
+				effBadge = " " + dimStyle.Render("("+eff+")")
 			}
-			right.WriteString(fmt.Sprintf("%s%s%s%s\n", cursor, mark, label, effBadge))
+			row = cursor + mark + label + effBadge
 		} else {
-			line := fmt.Sprintf("%-10s → %s", it.label, it.value)
-			if m.focusPane == paneItems && i == m.itemIdx {
-				line = lipgloss.NewStyle().Foreground(colorText).Bold(true).Render(line)
-			} else {
-				line = dimStyle.Render(line)
+			aliasName := lipgloss.NewStyle().Foreground(colorSky).Bold(isFocusedItem).Render(fmt.Sprintf("%-10s", it.label))
+			arrow := mutedStyle.Render(" → ")
+			target := dimStyle.Render(truncateText(it.value, rightInnerW-18))
+			if isFocusedItem {
+				target = lipgloss.NewStyle().Foreground(colorText).Bold(true).Render(truncateText(it.value, rightInnerW-18))
 			}
-			right.WriteString(fmt.Sprintf("%s%s\n", cursor, line))
+			row = cursor + aliasName + arrow + target
 		}
+
+		if isFocusedItem {
+			row = activeRowBgStyle.Width(rightInnerW).Render(row)
+		}
+		right.WriteString(row + "\n")
 	}
 	if end < len(items) {
-		right.WriteString(dimStyle.Render(fmt.Sprintf("  ↓ %d more below\n", len(items)-end)))
+		right.WriteString(mutedStyle.Render(fmt.Sprintf("  ▼ %d more below", len(items)-end)) + "\n")
 	}
 
-	lStyle := boxStyle.Width(leftWidth).MaxHeight(innerHeight + 4)
-	rStyle := boxStyle.Width(rightWidth).MaxHeight(innerHeight + 4)
+	lStyle := boxStyle.Width(leftWidth).Height(innerH).MaxHeight(innerH + 2)
+	rStyle := boxStyle.Width(rightWidth).Height(innerH).MaxHeight(innerH + 2)
 	if m.focusPane == paneBrands {
-		lStyle = focusedBoxStyle.Width(leftWidth).MaxHeight(innerHeight + 4)
+		lStyle = focusedBoxStyle.Width(leftWidth).Height(innerH).MaxHeight(innerH + 2)
 	} else {
-		rStyle = focusedBoxStyle.Width(rightWidth).MaxHeight(innerHeight + 4)
+		rStyle = focusedBoxStyle.Width(rightWidth).Height(innerH).MaxHeight(innerH + 2)
 	}
 
 	return lipgloss.JoinHorizontal(lipgloss.Top, lStyle.Render(left.String()), " ", rStyle.Render(right.String()))
 }
 
-func (m Model) viewSessions() string {
-	width := 90
-	if m.width > 60 && m.width-6 < width {
-		width = m.width - 6
-	}
+func (m Model) viewSessions(totalW int) string {
+	innerH := m.bodyInnerHeight()
 
-	var b strings.Builder
-	b.WriteString(accentStyle.Render("ACTIVE SESSIONS") + "\n\n")
 	if len(m.sessions) == 0 {
-		b.WriteString(dimStyle.Render("No active relay sessions. Spawn one with `relay spawn <brand> <prompt>`."))
-		return focusedBoxStyle.Width(width).Render(b.String())
+		var empty strings.Builder
+		empty.WriteString(sectionStyle.Render("ACTIVE SESSIONS") + "\n")
+		empty.WriteString(mutedStyle.Render(strings.Repeat("─", totalW-6)) + "\n\n")
+		empty.WriteString(dimStyle.Render("  No active relay sessions.") + "\n\n")
+		empty.WriteString("  " + mutedStyle.Render("Spawn one with: ") + accentStyle.Render("relay spawn pi -m opus \"Review this repo\""))
+		return focusedBoxStyle.Width(totalW - 2).Height(innerH).MaxHeight(innerH + 2).Render(empty.String())
 	}
 
-	for i, s := range m.sessions {
+	// Wide terminal: clean master-detail split; narrow terminal: stacked single pane.
+	if totalW >= 94 {
+		leftW := totalW*46/100 - 2
+		if leftW < 40 {
+			leftW = 40
+		}
+		rightW := totalW - leftW - 5
+		if rightW < 36 {
+			rightW = 36
+		}
+
+		leftPane := m.renderSessionList(leftW, innerH)
+		rightPane := m.renderSessionDetail(rightW, innerH)
+		return lipgloss.JoinHorizontal(
+			lipgloss.Top,
+			focusedBoxStyle.Width(leftW).Height(innerH).MaxHeight(innerH+2).Render(leftPane),
+			" ",
+			boxStyle.Width(rightW).Height(innerH).MaxHeight(innerH+2).Render(rightPane),
+		)
+	}
+
+	// Stacked compact layout
+	var b strings.Builder
+	b.WriteString(m.renderSessionList(totalW-2, innerH/2+2))
+	b.WriteString("\n")
+	b.WriteString(m.renderSessionDetail(totalW-2, innerH/2-1))
+	return focusedBoxStyle.Width(totalW - 2).Height(innerH).MaxHeight(innerH + 2).Render(b.String())
+}
+
+func (m Model) renderSessionList(paneW, innerH int) string {
+	innerW := paneW - 4
+	if innerW < 24 {
+		innerW = 24
+	}
+	var b strings.Builder
+	b.WriteString(sectionStyle.Render(fmt.Sprintf("SESSIONS (%d)", len(m.sessions))) + "\n")
+	b.WriteString(mutedStyle.Render(strings.Repeat("─", innerW)) + "\n")
+
+	maxRows := (innerH - 3) / 2
+	if maxRows < 2 {
+		maxRows = 2
+	}
+	start := 0
+	if m.sessionIdx >= maxRows {
+		start = m.sessionIdx - maxRows + 1
+	}
+	end := start + maxRows
+	if end > len(m.sessions) {
+		end = len(m.sessions)
+	}
+
+	for i := start; i < end; i++ {
+		s := m.sessions[i]
+		isSel := i == m.sessionIdx
+		icon, col := brandAccent(s.Brand)
+
 		cursor := "  "
-		name := s.Name
-		if i == m.sessionIdx {
-			cursor = "▸ "
-			name = selectedRowStyle.Render(s.Name)
+		nameStr := lipgloss.NewStyle().Foreground(colorText).Bold(true).Render(s.Name)
+		if isSel {
+			cursor = lipgloss.NewStyle().Foreground(colorMauve).Bold(true).Render("▸ ")
+			nameStr = selectedRowStyle.Render(s.Name)
 		}
-		statusBadge := ""
-		switch s.Status {
-		case "alive":
-			statusBadge = selectedRowStyle.Render("● alive") + " "
-		case "exited":
-			statusBadge = errStyle.Render("○ exited") + " "
+
+		statusBadge := alivePillStyle.Render("● alive")
+		if s.Status == "exited" {
+			statusBadge = exitedPillStyle.Render("○ exited")
 		}
+
+		brandBadge := lipgloss.NewStyle().Foreground(col).Render(icon + " " + s.Brand)
+		row1 := fmt.Sprintf("%s%s  %s  %s", cursor, statusBadge, nameStr, brandBadge)
+		if isSel {
+			row1 = activeRowBgStyle.Width(innerW).Render(row1)
+		}
+		b.WriteString(row1 + "\n")
+
 		metaParts := []string{
-			s.Brand,
-			s.Model,
+			truncateText(s.Model, 24),
 			s.Backend,
-			fmt.Sprintf("turns:%d", s.Turns),
+			fmt.Sprintf("t:%d", s.Turns),
 		}
 		if stats := formatTUIStats(s); stats != "" {
 			metaParts = append(metaParts, stats)
@@ -821,24 +1084,103 @@ func (m Model) viewSessions() string {
 		if s.WorktreeBranch != "" {
 			metaParts = append(metaParts, "wt:"+s.WorktreeBranch)
 		}
-		meta := dimStyle.Render("[" + strings.Join(metaParts, " · ") + "]")
-		b.WriteString(fmt.Sprintf("%s%s%s  %s\n", cursor, statusBadge, name, meta))
+		metaLine := truncateText(strings.Join(metaParts, " · "), innerW-4)
+		b.WriteString("    " + dimStyle.Render(metaLine) + "\n")
 	}
 
-	if m.sessionIdx < len(m.sessions) {
-		sel := m.sessions[m.sessionIdx]
-		b.WriteString("\n" + warnStyle.Render("Last output ("+sel.Name+")") + "\n")
-		preview := sel.LastOutput
-		if len(preview) > 600 {
-			preview = preview[len(preview)-600:]
-		}
-		if preview == "" {
-			preview = "(no captured output yet)"
-		}
-		b.WriteString(dimStyle.Render(preview))
+	if end < len(m.sessions) {
+		b.WriteString(mutedStyle.Render(fmt.Sprintf("  ▼ %d more below", len(m.sessions)-end)))
+	}
+	return b.String()
+}
+
+func (m Model) renderSessionDetail(paneW, innerH int) string {
+	if m.sessionIdx < 0 || m.sessionIdx >= len(m.sessions) {
+		return ""
+	}
+	s := m.sessions[m.sessionIdx]
+	innerW := paneW - 4
+	if innerW < 24 {
+		innerW = 24
 	}
 
-	return focusedBoxStyle.Width(width).Render(b.String())
+	icon, col := brandAccent(s.Brand)
+	var b strings.Builder
+	b.WriteString(lipgloss.NewStyle().Foreground(col).Bold(true).Render(icon+" "+s.Name) + "\n")
+	b.WriteString(mutedStyle.Render(strings.Repeat("─", innerW)) + "\n")
+
+	kv := func(k, v string) {
+		b.WriteString(mutedStyle.Render(fmt.Sprintf("%-9s ", k)) + v + "\n")
+	}
+
+	modelText := lipgloss.NewStyle().Foreground(colorText).Render(s.Brand + "/" + s.Model)
+	if s.Effort != "" {
+		modelText += " " + warnStyle.Render("["+s.Effort+"]")
+	}
+	kv("model", modelText)
+
+	backendText := accentStyle.Render(s.Backend)
+	if s.Backend == "hc" && s.TerminalID != "" {
+		backendText += " " + dimStyle.Render("("+s.TerminalID+")")
+	}
+	kv("backend", backendText)
+
+	turnText := fmt.Sprintf("%d", s.Turns)
+	if stats := formatTUIStats(s); stats != "" {
+		turnText += "  " + dimStyle.Render(stats)
+	}
+	if idle := formatTUIIdleAge(s); idle != "" {
+		turnText += "  " + mutedStyle.Render("idle:"+idle)
+	}
+	kv("turns", lipgloss.NewStyle().Foreground(colorText).Render(turnText))
+
+	if s.WorktreeBranch != "" {
+		kv("worktree", wtBadgeStyle.Render("wt:"+s.WorktreeBranch))
+	}
+	if s.CWD != "" {
+		kv("cwd", dimStyle.Render(truncateText(s.CWD, innerW-12)))
+	}
+
+	b.WriteString("\n" + sectionStyle.Render("Last Output") + "\n")
+	preview := strings.TrimSpace(s.LastOutput)
+	if preview == "" {
+		preview = "(no captured output yet)"
+	}
+
+	// Fit output preview cleanly into remaining lines.
+	maxPreviewLines := innerH - 10
+	if maxPreviewLines < 3 {
+		maxPreviewLines = 3
+	}
+	wrapped := lipgloss.NewStyle().Width(innerW).Foreground(colorSubtext).Render(preview)
+	lines := strings.Split(wrapped, "\n")
+	if len(lines) > maxPreviewLines {
+		lines = lines[:maxPreviewLines-1]
+		lines = append(lines, mutedStyle.Render("… (run `relay read "+s.Name+"` for full output)"))
+	}
+	b.WriteString(strings.Join(lines, "\n"))
+	return b.String()
+}
+
+func formatTUIIdleAge(s *state.Session) string {
+	if s == nil {
+		return ""
+	}
+	ref := s.LastTurnAt
+	if ref.IsZero() {
+		ref = s.CreatedAt
+	}
+	if ref.IsZero() {
+		return ""
+	}
+	d := time.Since(ref)
+	if d < time.Minute {
+		return ""
+	}
+	if d < time.Hour {
+		return fmt.Sprintf("%dm", int(d.Minutes()))
+	}
+	return fmt.Sprintf("%dh", int(d.Hours()))
 }
 
 func formatTUIDurationMs(ms int64) string {
