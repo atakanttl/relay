@@ -350,7 +350,7 @@ func extractLatestReply(brand, screen, prompt string) string {
 		if isFooterBoundary(brand, t) {
 			break
 		}
-		if brand == "opencode" && (t == "┃" || t == "") && len(kept) == 0 {
+		if len(kept) == 0 && (t == "" || (brand == "opencode" && t == "┃")) {
 			continue
 		}
 		if brand == "claude" && len(kept) == 0 && strings.HasPrefix(t, "⏺ ") {
