@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -53,12 +54,14 @@ func run(args []string) error {
 		return cmdList(args[1:])
 	case "prune":
 		return cmdPrune(args[1:])
-	case "kill":
+	case "kill", "rm":
 		return cmdKill(args[1:])
 	case "kill-all", "killall":
 		return cmdKillAll(args[1:])
 	case "models":
 		return cmdModels(cfg, args[1:])
+	case "effort":
+		return cmdEffort(cfg, args[1:])
 	case "sync":
 		return cmdSync(cfg, args[1:])
 	case "config":
@@ -418,35 +421,61 @@ func cmdPrune(args []string) error {
 func cmdKill(args []string) error {
 	fs := flag.NewFlagSet("kill", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
+	allFlag := fs.Bool("all", false, "Kill all active sessions")
 	jsonFlag := fs.Bool("json", false, "Output JSON")
 
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	rest := fs.Args()
-	if len(rest) < 1 {
-		return fmt.Errorf("usage: relay kill <name>")
+	if *allFlag {
+		killed, err := backend.KillAll()
+		if err != nil {
+			return err
+		}
+		if *jsonFlag {
+			return printJSON(map[string]any{"killed": killed})
+		}
+		if len(killed) == 0 {
+			fmt.Println("No sessions to kill.")
+			return nil
+		}
+		fmt.Printf("Killed %d session(s): %s\n", len(killed), strings.Join(killed, ", "))
+		return nil
 	}
 
-	info, err := backend.KillWithInfo(rest[0])
-	if err != nil {
-		return err
+	rest := fs.Args()
+	if len(rest) < 1 {
+		return fmt.Errorf("usage: relay kill [--all] <name>...")
+	}
+
+	var results []*backend.KillResult
+	for _, name := range rest {
+		info, err := backend.KillWithInfo(name)
+		if err != nil {
+			return err
+		}
+		results = append(results, info)
 	}
 	if *jsonFlag {
-		return printJSON(info)
-	}
-	fmt.Printf("Killed %s\n", info.Name)
-	if info.WorktreeRemoved {
-		if info.WorktreeBranch != "" {
-			fmt.Printf("  worktree removed (%s)\n", info.WorktreeBranch)
-		} else {
-			fmt.Println("  worktree removed")
+		if len(results) == 1 {
+			return printJSON(results[0])
 		}
-	} else if info.WorktreeKept {
-		fmt.Printf("  worktree kept: branch %s at %s\n", info.WorktreeBranch, info.WorktreePath)
+		return printJSON(results)
 	}
-	if info.Note != "" {
-		fmt.Printf("  note: %s\n", info.Note)
+	for _, info := range results {
+		fmt.Printf("Killed %s\n", info.Name)
+		if info.WorktreeRemoved {
+			if info.WorktreeBranch != "" {
+				fmt.Printf("  worktree removed (%s)\n", info.WorktreeBranch)
+			} else {
+				fmt.Println("  worktree removed")
+			}
+		} else if info.WorktreeKept {
+			fmt.Printf("  worktree kept: branch %s at %s\n", info.WorktreeBranch, info.WorktreePath)
+		}
+		if info.Note != "" {
+			fmt.Printf("  note: %s\n", info.Note)
+		}
 	}
 	return nil
 }
@@ -487,6 +516,17 @@ func cmdModels(cfg *config.Config, args []string) error {
 	for _, k := range cfg.OrderedBrands() {
 		b := cfg.Brands[k]
 		fmt.Printf("%s (%s) — default: %s\n", k, b.DisplayName, b.Default)
+		if lvls := cfg.SupportedEfforts(k, b.Default); len(lvls) > 0 {
+			fmt.Printf("  efforts (%s): %s\n", b.Default, strings.Join(lvls, ", "))
+		}
+		if len(b.ModelEfforts) > 0 {
+			var effPairs []string
+			for mdl, eff := range b.ModelEfforts {
+				effPairs = append(effPairs, mdl+"="+eff)
+			}
+			sort.Strings(effPairs)
+			fmt.Printf("  per-model efforts: %s\n", strings.Join(effPairs, ", "))
+		}
 		for _, m := range b.Models {
 			marker := "  "
 			if m == b.Default {
@@ -500,6 +540,52 @@ func cmdModels(cfg *config.Config, args []string) error {
 			}
 		}
 	}
+	return nil
+}
+
+func cmdEffort(cfg *config.Config, args []string) error {
+	if len(args) != 3 {
+		return fmt.Errorf("usage: relay effort <brand> <model|alias> <level|none>")
+	}
+	brand, err := config.NormalizeBrand(args[0])
+	if err != nil {
+		return err
+	}
+	model, err := cfg.ResolveModel(brand, args[1])
+	if err != nil {
+		return err
+	}
+	level := strings.ToLower(strings.TrimSpace(args[2]))
+	switch level {
+	case "none", "default", "clear":
+		cfg.SetModelEffort(brand, model, "")
+		if err := config.Save(cfg); err != nil {
+			return err
+		}
+		fmt.Printf("Cleared effort for %s/%s (using CLI default)\n", brand, model)
+		return nil
+	}
+
+	supported := cfg.SupportedEfforts(brand, model)
+	if len(supported) == 0 {
+		return fmt.Errorf("%s/%s does not support effort levels", brand, model)
+	}
+	valid := false
+	for _, s := range supported {
+		if strings.EqualFold(s, level) {
+			level = s
+			valid = true
+			break
+		}
+	}
+	if !valid {
+		return fmt.Errorf("invalid effort %q for %s/%s (supported: %s)", args[2], brand, model, strings.Join(supported, ", "))
+	}
+	cfg.SetModelEffort(brand, model, level)
+	if err := config.Save(cfg); err != nil {
+		return err
+	}
+	fmt.Printf("Set %s/%s effort → %s\n", brand, model, level)
 	return nil
 }
 
@@ -618,9 +704,10 @@ Usage:
   relay read [flags] <name>               Read a session's latest output
   relay ls [--json]                       List sessions with live status & stats
   relay prune [--json]                    Remove all exited sessions from state
-  relay kill [--json] <name>              Terminate a session (and clean up worktree)
+  relay kill [--json] <name>... | --all   Terminate session(s) (and clean up worktree)
   relay kill-all [--json]                 Terminate all sessions
   relay models [--json]                   List configured brands, models, and efforts
+  relay effort <brand> <model> <level>    Set or clear (none/default/clear) per-model effort
   relay sync [--json]                     Sync available models from installed CLIs
   relay config                            Print current configuration
   relay tui                               Launch interactive TUI
