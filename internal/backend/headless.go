@@ -180,7 +180,7 @@ func runHeadlessTurn(brandCfg config.BrandConfig, brand, model, effort, cwd, res
 		args = append(args, prompt)
 
 	default:
-		return "", "", turnUsage{}, fmt.Errorf("unsupported headless brand %q", brand)
+		return "", "", turnUsage{}, fmt.Errorf("unsupported headless agent %q", brand)
 	}
 
 	cmd := exec.CommandContext(ctx, bin, args...)

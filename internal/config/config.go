@@ -273,15 +273,15 @@ func NormalizeBrand(raw string) (string, error) {
 	case "opencode", "opencode-go", "oc":
 		return "opencode", nil
 	default:
-		return "", fmt.Errorf("unknown brand %q (supported: pi, codex, claude, agy/gemini, opencode)", raw)
+		return "", fmt.Errorf("unknown agent %q (supported: pi, codex, claude, agy/gemini, opencode)", raw)
 	}
 }
 
-// ResolveModel returns the concrete model ID for a brand given an optional alias or model string.
+// ResolveModel returns the concrete model ID for an agent given an optional alias or model string.
 func (c *Config) ResolveModel(brand, requested string) (string, error) {
 	b, ok := c.Brands[brand]
 	if !ok {
-		return "", fmt.Errorf("brand %q not configured", brand)
+		return "", fmt.Errorf("agent %q not configured", brand)
 	}
 	req := strings.TrimSpace(requested)
 	if req == "" {

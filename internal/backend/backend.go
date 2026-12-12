@@ -150,7 +150,7 @@ func Spawn(cfg *config.Config, opts SpawnOpts) (*TurnResult, error) {
 
 	brandCfg, ok := cfg.Brands[opts.Brand]
 	if !ok {
-		return nil, fmt.Errorf("brand %q not configured", opts.Brand)
+		return nil, fmt.Errorf("agent %q not configured", opts.Brand)
 	}
 	opts.Effort = cfg.ResolveEffort(opts.Brand, opts.Model, opts.Effort)
 
@@ -185,7 +185,7 @@ func Send(cfg *config.Config, opts SendOpts) (*TurnResult, error) {
 	}
 	brandCfg, ok := cfg.Brands[sess.Brand]
 	if !ok {
-		return nil, fmt.Errorf("brand %q not configured", sess.Brand)
+		return nil, fmt.Errorf("agent %q not configured", sess.Brand)
 	}
 
 	if sess.Backend == "hc" {

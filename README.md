@@ -9,7 +9,7 @@ Built mainly for switching/delegating across multiple subscriptions (especially 
 - `relay spawn` starts a subagent and **keeps it alive**; `relay send` continues the same session instead of starting over; `relay kill` stops it.
 - **Inside [Herdr](https://github.com/herdr-io/herdr) (`$HC_TERMINAL_ID` set):** runs live interactive terminals via `hc` (supports `--bg`, `wait --any|--all`, and `attach` with `Ctrl+Q` detach).
 - **Outside Herdr:** falls back to each CLI's native resumable session IDs (`pi --session-id`, `codex exec resume`, `claude --resume`, `agy --conversation`, `opencode --session`). `relay attach` resumes interactively (`Ctrl+D` to exit).
-- Includes `skill/SKILL.md` so coding agents only call `relay` when you ask for a *different* brand than your current harness (or in Pi, which has no built-in subagents).
+- Includes `skill/SKILL.md` so coding agents only call `relay` when you ask for a *different* agent CLI than your current harness (or in Pi, which has no built-in subagents).
 
 ## Install
 

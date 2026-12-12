@@ -100,7 +100,7 @@ func buildHeadlessAttachArgs(brandCfg config.BrandConfig, sess *state.Session) (
 		extraEnv = []string{"OPENCODE_CONFIG_CONTENT=" + string(cfgJSON)}
 		args = []string{"--standalone", "--auto", "--session", sess.SessionID}
 	default:
-		return "", nil, nil, fmt.Errorf("interactive headless attach is not supported for brand %q", sess.Brand)
+		return "", nil, nil, fmt.Errorf("interactive headless attach is not supported for agent %q", sess.Brand)
 	}
 	return bin, args, extraEnv, nil
 }
@@ -115,7 +115,7 @@ func attachHeadless(cfg *config.Config, sess *state.Session) error {
 	}
 	brandCfg, ok := cfg.Brands[sess.Brand]
 	if !ok {
-		return fmt.Errorf("brand %q not configured", sess.Brand)
+		return fmt.Errorf("agent %q not configured", sess.Brand)
 	}
 	bin, args, extraEnv, err := buildHeadlessAttachArgs(brandCfg, sess)
 	if err != nil {

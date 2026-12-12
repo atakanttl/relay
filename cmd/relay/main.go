@@ -151,7 +151,7 @@ func cmdSpawn(cfg *config.Config, args []string) error {
 	rest := fs.Args()
 	if brandArg == "" {
 		if len(rest) < 1 {
-			return fmt.Errorf("usage: relay spawn <brand> [flags] [prompt...]")
+			return fmt.Errorf("usage: relay spawn <agent> [flags] [prompt...]")
 		}
 		brandArg = rest[0]
 		rest = rest[1:]
@@ -684,7 +684,7 @@ func cmdModels(cfg *config.Config, args []string) error {
 
 func cmdEffort(cfg *config.Config, args []string) error {
 	if len(args) != 3 {
-		return fmt.Errorf("usage: relay effort <brand> <model|alias> <level|none>")
+		return fmt.Errorf("usage: relay effort <agent> <model|alias> <level|none>")
 	}
 	brand, err := config.NormalizeBrand(args[0])
 	if err != nil {
@@ -835,7 +835,7 @@ func printHelp() {
 
 Usage:
   relay                                   Launch interactive TUI
-  relay spawn [flags] <brand> [prompt...] Spawn a new subagent session
+  relay spawn [flags] <agent> [prompt...] Spawn a new subagent session
   relay send [flags] <name> [prompt...]   Send a follow-up prompt to a session
   relay wait [flags] <name>               Wait for a session's current turn
   relay wait --all [flags]                Wait for all active sessions
@@ -847,13 +847,13 @@ Usage:
   relay kill [--json] <name>... | --all   Terminate session(s) (and clean up worktree)
   relay kill-all [--json]                 Terminate all sessions
   relay models [--all] [--json]           List active defaults, aliases, and efforts (--all for full list)
-  relay effort <brand> <model> <level>    Set or clear (none/default/clear) per-model effort
+  relay effort <agent> <model> <level>    Set or clear (none/default/clear) per-model effort
   relay sync [--json]                     Sync available models from installed CLIs
   relay config                            Print current configuration
   relay tui                               Launch interactive TUI
   relay help                              Show this help
 
-Brands:
+Agents:
   pi, codex, claude, agy (gemini), opencode
 
 Spawn flags:

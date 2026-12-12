@@ -813,9 +813,9 @@ func (m Model) viewModels(totalW int) string {
 
 	// Left pane: brands
 	var left strings.Builder
-	leftTitle := sectionStyle.Render("BRANDS")
+	leftTitle := sectionStyle.Render("AGENTS")
 	if m.focusPane == paneBrands {
-		leftTitle = lipgloss.NewStyle().Foreground(colorMauve).Bold(true).Render("● BRANDS")
+		leftTitle = lipgloss.NewStyle().Foreground(colorMauve).Bold(true).Render("● AGENTS")
 	}
 	left.WriteString(leftTitle + "\n")
 	if !compact {
