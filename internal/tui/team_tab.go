@@ -807,20 +807,21 @@ func (t *teamTab) updatePrompt(msg tea.KeyMsg) (string, bool, *config.Config, te
 }
 
 func (t teamTab) View(totalW, innerH int, st themeStyles) string {
+	overlayH := innerH + 2
 	if t.picker != nil {
-		return t.picker.View(totalW, innerH+4, st)
+		return t.picker.View(totalW, overlayH, st)
 	}
 	if t.presets != nil {
-		return t.presets.View(totalW, innerH+4, st)
+		return t.presets.View(totalW, overlayH, st)
 	}
 	if t.wizard != nil {
-		return t.wizard.View(totalW, innerH+4, st)
+		return t.wizard.View(totalW, overlayH, st)
 	}
 	if t.planView != nil {
-		return t.planView.View(totalW, innerH+4, st)
+		return t.planView.View(totalW, overlayH, st)
 	}
 	if t.diff != nil {
-		return t.viewDiffOverlay(totalW, innerH+2, st)
+		return t.viewDiffOverlay(totalW, overlayH, st)
 	}
 
 	if len(t.runs) == 0 {

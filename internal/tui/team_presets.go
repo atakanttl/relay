@@ -490,9 +490,14 @@ func (e presetsEditor) View(width, height int, st themeStyles) string {
 	if rightW < 32 {
 		rightW = 32
 	}
-	innerH := height - 5
-	if innerH < 10 {
-		innerH = 10
+	innerH := height - 3 // 2 box borders + 1 hints line
+	if e.addingPreset {
+		innerH -= 3
+	} else if e.confirmDelete != "" {
+		innerH -= 1
+	}
+	if innerH < 6 {
+		innerH = 6
 	}
 
 	leftPane := e.viewPresetsPane(leftW, st)

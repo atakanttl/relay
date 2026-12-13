@@ -471,7 +471,11 @@ func (pv teamPlanView) viewContract(width, height int, st themeStyles) string {
 		st.renderKeyHint("q/esc", "back"),
 	}
 	b.WriteString(strings.Join(hints, "  "))
-	return st.focusedBox.Width(width - 2).Render(b.String())
+	boxInnerH := height - 2
+	if boxInnerH < 5 {
+		boxInnerH = 5
+	}
+	return st.focusedBox.Width(width - 2).Height(boxInnerH).MaxHeight(height).Render(b.String())
 }
 
 func (pv teamPlanView) viewPlan(width, height int, st themeStyles) string {
@@ -550,7 +554,11 @@ func (pv teamPlanView) viewPlan(width, height int, st themeStyles) string {
 		st.renderKeyHint("q", "back"),
 	}
 	b.WriteString(strings.Join(hints, "  "))
-	return st.focusedBox.Width(width - 2).Render(b.String())
+	boxInnerH := height - 2
+	if boxInnerH < 5 {
+		boxInnerH = 5
+	}
+	return st.focusedBox.Width(width - 2).Height(boxInnerH).MaxHeight(height).Render(b.String())
 }
 
 func (pv teamPlanView) renderValidationBadges(st themeStyles) string {
@@ -612,5 +620,9 @@ func (pv teamPlanView) viewScrollableOverlay(title, content string, scroll, widt
 		b.WriteString(lipgloss.NewStyle().Foreground(st.theme.Text).Render(truncateText(line, innerW)) + "\n")
 	}
 	b.WriteString("\n" + st.renderKeyHint("jk/pgup/pgdn", "scroll") + "  " + st.renderKeyHint("q/esc", "close"))
-	return st.focusedBox.Width(width - 2).Render(b.String())
+	boxInnerH := height - 2
+	if boxInnerH < 5 {
+		boxInnerH = 5
+	}
+	return st.focusedBox.Width(width - 2).Height(boxInnerH).MaxHeight(height).Render(b.String())
 }

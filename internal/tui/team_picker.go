@@ -359,20 +359,25 @@ func (p modelPicker) View(width, height int, st themeStyles) string {
 	if height <= 0 {
 		height = 20
 	}
+	// st.focusedBox has 2 border chars + 4 horizontal padding chars = 6.
 	innerW := width - 6
 	if innerW < 40 {
 		innerW = 40
+	}
+	boxInnerH := height - 2
+	if boxInnerH < 5 {
+		boxInnerH = 5
 	}
 
 	var b strings.Builder
 
 	// Header: title on left, filter on right
-	titleStr := st.section.Render(p.title)
+	titleStr := st.section.Render(truncateText(p.title, innerW/2))
 	if p.title == "" {
 		titleStr = st.section.Render("pick model")
 	}
 	filterStr := st.muted.Render("filter: ") +
-		lipgloss.NewStyle().Foreground(st.theme.Text).Bold(true).Render(p.filter) +
+		lipgloss.NewStyle().Foreground(st.theme.Text).Bold(true).Render(truncateText(p.filter, innerW/3)) +
 		st.warn.Render("▏")
 	gap := innerW - lipgloss.Width(titleStr) - lipgloss.Width(filterStr)
 	if gap < 2 {
@@ -382,7 +387,7 @@ func (p modelPicker) View(width, height int, st themeStyles) string {
 	b.WriteString(st.muted.Render(strings.Repeat("─", innerW)) + "\n")
 
 	// Multi-select summary bar
-	headerLines := 3
+	headerLines := 2
 	if p.multi {
 		var parts []string
 		if p.allowAll {
@@ -401,13 +406,13 @@ func (p modelPicker) View(width, height int, st themeStyles) string {
 		headerLines++
 	}
 
-	footerLines := 2
+	footerLines := 2 // blank separator + hints line
 	if p.confirmHeld != nil {
-		footerLines++
+		footerLines += 2 // blank separator + confirm line
 	}
-	maxVisible := height - headerLines - footerLines - 2
-	if maxVisible < 3 {
-		maxVisible = 3
+	maxVisible := boxInnerH - headerLines - footerLines
+	if maxVisible < 1 {
+		maxVisible = 1
 	}
 
 	idxs := p.filteredIndices()
@@ -433,7 +438,9 @@ func (p modelPicker) View(width, height int, st themeStyles) string {
 			}
 
 			check := ""
+			checkW := 0
 			if p.multi {
+				checkW = 4
 				if selIdx := slices.Index(p.selected, it.Spec); selIdx >= 0 {
 					check = st.selectedRow.Render(fmt.Sprintf("[%d] ", selIdx+1))
 				} else {
@@ -442,27 +449,35 @@ func (p modelPicker) View(width, height int, st themeStyles) string {
 			}
 
 			_, col := st.brandAccent(it.Brand)
-			brandStr := fmt.Sprintf("%-8s", it.Brand)
-			aliasStr := fmt.Sprintf("%-10s", truncateText(it.Alias, 10))
-			modelW := innerW - 44
-			if p.multi {
-				modelW -= 4
-			}
-			if modelW < 16 {
-				modelW = 16
-			}
-			modelStr := fmt.Sprintf("%-*s", modelW, truncateText(it.Model, modelW))
-
-			effStr := "          "
-			if it.Effort != "" {
-				effStr = fmt.Sprintf("%-10s", "["+it.Effort+"]")
-			}
-
-			planStr := fmt.Sprintf("%-13s", truncateText(it.PlanKey, 13))
+			const (
+				brandW = 8
+				aliasW = 10
+				effW   = 10
+				planW  = 13
+			)
 			holdStr := ""
+			holdW := 0
 			if it.Held {
 				holdStr = " ⏸ until " + it.HoldUntil.Format("15:04")
+				holdW = lipgloss.Width(holdStr)
 			}
+			// Exact column budget: cursor(2) + checkW + brand(8) + " " + alias(10) + " " + modelW + " " + eff(10) + " " + plan(13) + holdW == innerW
+			fixedW := 2 + checkW + brandW + 1 + aliasW + 1 + 1 + effW + 1 + planW + holdW
+			modelW := innerW - fixedW
+			if modelW < 10 {
+				modelW = 10
+			}
+
+			brandStr := fmt.Sprintf("%-*s", brandW, truncateText(it.Brand, brandW))
+			aliasStr := fmt.Sprintf("%-*s", aliasW, truncateText(it.Alias, aliasW))
+			modelStr := fmt.Sprintf("%-*s", modelW, truncateText(it.Model, modelW))
+
+			effStr := strings.Repeat(" ", effW)
+			if it.Effort != "" {
+				effStr = fmt.Sprintf("%-*s", effW, truncateText("["+it.Effort+"]", effW))
+			}
+
+			planStr := fmt.Sprintf("%-*s", planW, truncateText(it.PlanKey, planW))
 
 			var row string
 			if it.Held {
@@ -480,14 +495,16 @@ func (p modelPicker) View(width, height int, st themeStyles) string {
 			}
 
 			if isFocused {
-				row = st.activeRowBg.Width(innerW).Render(row)
+				row = st.activeRowBg.Width(innerW).MaxWidth(innerW).Render(row)
+			} else {
+				row = lipgloss.NewStyle().MaxWidth(innerW).Render(row)
 			}
 			b.WriteString(row + "\n")
 		}
 	}
 
 	if p.confirmHeld != nil {
-		b.WriteString("\n" + st.warn.Render(fmt.Sprintf("Plan %s is held until %s. Pick anyway? (y/n)", p.confirmHeld.PlanKey, p.confirmHeld.HoldUntil.Format("15:04"))))
+		b.WriteString("\n" + st.warn.Render(truncateText(fmt.Sprintf("Plan %s is held until %s. Pick anyway? (y/n)", p.confirmHeld.PlanKey, p.confirmHeld.HoldUntil.Format("15:04")), innerW)))
 	}
 
 	b.WriteString("\n")
@@ -504,7 +521,7 @@ func (p modelPicker) View(width, height int, st themeStyles) string {
 		hints = append(hints, st.renderKeyHint("↵", "select"))
 	}
 	hints = append(hints, st.renderKeyHint("esc", "cancel"))
-	b.WriteString(strings.Join(hints, "  "))
+	b.WriteString(lipgloss.NewStyle().MaxWidth(innerW).Render(strings.Join(hints, "  ")))
 
-	return st.focusedBox.Width(width - 2).Render(b.String())
+	return st.focusedBox.Width(width - 2).Height(boxInnerH).MaxHeight(height).Render(b.String())
 }

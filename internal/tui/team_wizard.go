@@ -544,7 +544,11 @@ func (w teamWizard) View(width, height int, st themeStyles) string {
 
 	b.WriteString("\n\n")
 	b.WriteString(w.viewHints(st))
-	return st.focusedBox.Width(width - 2).Render(b.String())
+	boxInnerH := height - 2
+	if boxInnerH < 5 {
+		boxInnerH = 5
+	}
+	return st.focusedBox.Width(width - 2).Height(boxInnerH).MaxHeight(height).Render(b.String())
 }
 
 func (w teamWizard) viewStepSpec(innerW int, st themeStyles) string {

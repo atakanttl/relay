@@ -498,3 +498,66 @@ func TestTeamsTabFinishMergeToggleAndContractReview(t *testing.T) {
 		t.Fatalf("expected CmdSendLead with notes, got %+v", *sent)
 	}
 }
+
+func TestTeamPresetsPickerFitsWithinTerminalHeight(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.Team.Presets = map[string]config.TeamPreset{
+		"small": {Lead: config.StringList{"neon"}, Workers: config.StringList{"hydrogen"}},
+		"full":  {Lead: config.StringList{"opus"}, Workers: config.StringList{"all"}},
+	}
+	cfg.Team.Default = "small"
+
+	for _, sz := range []struct{ w, h int }{{80, 20}, {100, 24}, {120, 30}} {
+		m := newModel(cfg)
+		m.activeTab = tabTeams
+		m.width = sz.w
+		m.height = sz.h
+		m.teams.loadRunsFn = func() ([]*team.RunState, error) { return nil, nil }
+
+		// Open Presets editor ('P')
+		next, _ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'P'}})
+		m = next.(Model)
+		if m.teams.presets == nil {
+			t.Fatalf("%dx%d: expected presets editor open", sz.w, sz.h)
+		}
+		presetsView := m.View()
+		presetsLines := strings.Split(presetsView, "\n")
+		if len(presetsLines) > sz.h {
+			t.Fatalf("%dx%d: presets view overflowed terminal height (%d > %d)", sz.w, sz.h, len(presetsLines), sz.h)
+		}
+		if !strings.Contains(presetsLines[0], "relay") {
+			t.Fatalf("%dx%d: presets view top bar missing on line 0: %q", sz.w, sz.h, presetsLines[0])
+		}
+
+		// Press Enter on preset -> opens modelPicker (single)
+		next, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+		m = next.(Model)
+		if m.teams.presets.picker == nil {
+			t.Fatalf("%dx%d: expected model picker open on enter", sz.w, sz.h)
+		}
+		pickerView := m.View()
+		pickerLines := strings.Split(pickerView, "\n")
+		if len(pickerLines) > sz.h {
+			t.Fatalf("%dx%d: preset model picker overflowed terminal height (%d > %d)", sz.w, sz.h, len(pickerLines), sz.h)
+		}
+		if !strings.Contains(pickerLines[0], "relay") {
+			t.Fatalf("%dx%d: picker view top bar missing on line 0: %q", sz.w, sz.h, pickerLines[0])
+		}
+
+		// Cancel picker and press '2' -> opens multi-select modelPicker (workers)
+		next, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+		m = next.(Model)
+		next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'2'}})
+		m = next.(Model)
+		if m.teams.presets.picker == nil || !m.teams.presets.picker.multi {
+			t.Fatalf("%dx%d: expected multi model picker open on '2'", sz.w, sz.h)
+		}
+		multiLines := strings.Split(m.View(), "\n")
+		if len(multiLines) > sz.h {
+			t.Fatalf("%dx%d: multi model picker overflowed terminal height (%d > %d)", sz.w, sz.h, len(multiLines), sz.h)
+		}
+		if !strings.Contains(multiLines[0], "relay") {
+			t.Fatalf("%dx%d: multi picker view top bar missing on line 0: %q", sz.w, sz.h, multiLines[0])
+		}
+	}
+}
