@@ -36,7 +36,7 @@ relay
 ## Usage
 
 ```sh
-relay                                                # TUI: models, per-model efforts, aliases, sessions, teams
+relay                                                # TUI: models, per-model efforts, aliases, sessions
 relay sync                                           # pull model/effort lists from installed CLIs
 relay models [--all]                                 # show defaults, aliases, efforts
 relay effort codex <model> high                      # set per-model effort
@@ -71,33 +71,18 @@ Worktrees are created beside the repo as `<repo>-relay-<name>` on branch `relay/
 
 `relay race` runs up to 6 `brand[:model]` entries concurrently and ranks them by check result, then diff size, then time. Checks run one at a time in each worktree. Sessions stay alive after the race so you can `relay send` follow-ups before `race pick`, which discards the losers; `--merge` (clean checkout of the original branch required) runs `git merge --no-ff`, otherwise the winner's `relay/<race>-<entry>` branch is kept.
 
-Build a whole project or feature with a team of agents — a lead plans the work, workers build it in parallel, relay merges and tests the result. Starting a run (inline prompts work fine; no `DESIGN.md` required):
+Run a multi-wave parallel build from a `plan.json` (your calling agent acts as the lead — committing any shared contract types and writing `plan.json`, while plain Go runs parallel worktree waves, enforces disjoint file ownership, merges, tests, routes failures, and hands off across subscriptions on quota limits):
 ```sh
-relay team "Add OAuth2 device flow, token refresh, and status command"   # inline prompt
-relay team DESIGN.md                                                     # from a spec file
-relay team -f DESIGN.md "Focus on providers and CLI"                     # spec file + extra instructions
-relay team - < brief.txt                                                 # read the prompt from stdin
-relay team start --plan plan.json --lead self --workers all --yes        # caller-as-lead (no Lead spawned)
-relay team DESIGN.md --lead opus --workers all                           # every model in your roster
-relay team DESIGN.md -t small                                            # saved preset (small, full, ...)
-relay team DESIGN.md --bg                                                # start and return immediately
-relay team DESIGN.md --review-contract                                   # checkpoint after the lead writes the contract
+relay team plan.json --workers pi:hydrogen,codex:luna,opencode:glm [--parallel 3] [--fix-rounds 2]
+relay team ls                                        # past runs: phase, waves, merged tasks
+relay team status [id]                               # phase, task table, holds, tokens
+relay team diff [id] [task]                          # integrated (or per-task) diff vs base
+relay team resume [id]                               # continue after fixing a needs-you / Ctrl+C pause
+relay team finish [id] [--merge]                     # clean up worktrees; --merge merges into base branch
+relay team clean [id]                                # kill sessions, remove worktrees and branches
 ```
 
-Managing runs (`[id]` defaults to the latest run in the current repo):
-```sh
-relay team ls                             # runs: id, repo, phase, progress, waiting?
-relay team status [id]                    # phase, task table, holds, last events
-relay team attach [id]                    # follow live events (ctrl+c detaches; run continues)
-relay team approve [id]                   # pass the plan (or contract) checkpoint
-relay team swap [id] <task|lead> <model>  # switch models mid-run
-relay team workers [id] <list>            # change the pool for unstarted tasks and fallbacks
-relay team pause|resume|stop [id]         # pause, resume, or stop the run
-relay team finish [id] [--merge]          # merge the integration branch into the base branch, clean up
-relay team clean [id]                     # stop everything, remove worktrees and branches
-```
-
-The lead turns your prompt or spec into a plan of tasks with **disjoint file ownership** and writes an optional frozen **contract** (shared types, stubs) in an integration worktree — or when invoked from an agent with `--plan plan.json --lead self`, the calling agent acts as the lead itself with zero extra lead spawns. Workers build their tasks in parallel worktrees, spread across your subscriptions, and plain Go does the rest: wave merges, checks, failure attribution back to the owning worker, and switching models when a quota runs out. Watch and steer runs in the TUI's third tab (**Teams**): review plans, swap models (with `←→`/`Tab` effort cycling), attach, finish/clean, and edit presets and your roster (spawning stays in CLI/agents, just like the Sessions tab).
+If a worker needs changes outside its owned paths it writes `RELAY_REQUESTS.md`; on blocking requests or exhausted fix rounds, `relay team` pauses in `needs-you` with the integration worktree path so the calling agent can fix/commit there and run `relay team resume [id]`.
 
 ## Permissions & Safety
 

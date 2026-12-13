@@ -1,516 +1,715 @@
+// Package team implements `relay team`: a lightweight, deterministic multi-agent
+// wave runner driven by a caller-supplied plan.json.
 package team
 
 import (
-	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io/fs"
-	"os"
+	"path"
 	"path/filepath"
-	"sort"
+	"regexp"
+	"slices"
 	"strings"
+	"time"
 
 	"github.com/atakanttl/relay/internal/backend"
+	"github.com/atakanttl/relay/internal/config"
+	"github.com/atakanttl/relay/internal/race"
+	"github.com/atakanttl/relay/internal/state"
 )
 
-// ValidatePlanOpts configures plan validation.
-type ValidatePlanOpts struct {
-	TOC          []TOCSection
-	RepoFiles    []string
-	ParallelMax  int
-	ResolveModel func(spec string) error
+// Run phases.
+const (
+	PhaseBuilding = "building"
+	PhaseNeedsYou = "needs-you"
+	PhaseDone     = "done"
+	PhaseStopped  = "stopped"
+)
+
+// Task statuses.
+const (
+	TaskQueued   = "queued"
+	TaskRunning  = "running"
+	TaskChecking = "checking"
+	TaskFixing   = "fixing"
+	TaskBlocked  = "blocked"
+	TaskMerged   = "merged"
+	TaskFailed   = "failed"
+)
+
+// RequestsFile is the worktree-root side channel workers use to request changes
+// outside their owned files. Exempt from ownership checks and never committed.
+const RequestsFile = "RELAY_REQUESTS.md"
+
+// TaskIDPattern enforces <= 20 chars so session names `<runID>-<taskID>` and
+// handover suffixes (`<runID>-<taskID>-2`) stay within state.ValidateName (32 chars).
+var TaskIDPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,19}$`)
+
+// Plan is the task graph supplied by the calling agent via plan.json.
+type Plan struct {
+	Version  int        `json:"version,omitempty"`
+	Summary  string     `json:"summary,omitempty"`
+	Check    string     `json:"check,omitempty"`
+	Parallel int        `json:"parallel,omitempty"`
+	Frozen   []string   `json:"frozen,omitempty"` // optional read-only paths (disjoint from all task owns)
+	Tasks    []TaskSpec `json:"tasks"`
 }
 
-// ParsePlan parses raw JSON or extracts a JSON block from fenced Markdown
-// (```json ... ``` or ``` ... ```) if the lead wrapped its reply.
-func ParsePlan(raw []byte) (*Plan, error) {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 {
-		return nil, errors.New("plan output is empty")
-	}
-
-	candidate := extractJSONBlock(string(trimmed))
-	var p Plan
-	if err := json.Unmarshal([]byte(candidate), &p); err != nil {
-		return nil, fmt.Errorf("parse plan JSON: %w", err)
-	}
-	return &p, nil
+// TaskSpec defines one unit of work owned by a single worker.
+type TaskSpec struct {
+	ID          string   `json:"id"`
+	Title       string   `json:"title,omitempty"`
+	Description string   `json:"description"`
+	Owns        []string `json:"owns"`
+	Reads       []string `json:"reads,omitempty"`
+	DependsOn   []string `json:"depends_on,omitempty"`
+	Check       string   `json:"check,omitempty"`
+	Model       string   `json:"model,omitempty"` // optional explicit brand[:model[@effort]]
+	Wave        int      `json:"wave,omitempty"`  // derived by topological sort (1-indexed)
 }
 
-func extractJSONBlock(s string) string {
-	// If it already starts with '{', try it directly first.
-	if strings.HasPrefix(s, "{") {
-		return s
-	}
-
-	// Look for ```json ... ``` or ``` ... ``` fenced blocks.
-	lines := strings.Split(normalizeNewlines(s), "\n")
-	inBlock := false
-	var buf []string
-	for _, line := range lines {
-		t := strings.TrimSpace(line)
-		if !inBlock {
-			if strings.HasPrefix(t, "```") {
-				lang := strings.TrimSpace(strings.TrimPrefix(t, "```"))
-				if lang == "" || strings.EqualFold(lang, "json") || strings.EqualFold(lang, "jsonc") {
-					inBlock = true
-					buf = buf[:0]
-				}
-			}
-			continue
-		}
-		if strings.HasPrefix(t, "```") {
-			joined := strings.TrimSpace(strings.Join(buf, "\n"))
-			if strings.HasPrefix(joined, "{") {
-				return joined
-			}
-			inBlock = false
-			continue
-		}
-		buf = append(buf, line)
-	}
-
-	// Fallback: slice from first '{' to last '}'.
-	start := strings.IndexByte(s, '{')
-	end := strings.LastIndexByte(s, '}')
-	if start >= 0 && end > start {
-		return s[start : end+1]
-	}
-	return s
+// ModelRef is a resolved worker model specification with its subscription plan key.
+type ModelRef struct {
+	Spec    string `json:"spec"`             // e.g. "pi:hydrogen" or "codex:astra@xhigh"
+	Brand   string `json:"brand"`            // normalized agent brand
+	Model   string `json:"model"`            // concrete CLI model ID
+	Effort  string `json:"effort,omitempty"` // resolved or overridden effort
+	PlanKey string `json:"plan_key"`         // subscription quota key
 }
 
-// ValidatePlan validates a Plan against structural, glob, dependency, TOC,
-// parallelism, and model rules. It also computes Wave on tasks when dependencies are valid.
-func ValidatePlan(p *Plan, opts ValidatePlanOpts) []error {
-	if p == nil {
-		return []error{errors.New("plan is nil")}
-	}
-
-	var errs []error
-	parallelMax := opts.ParallelMax
-	if parallelMax <= 0 {
-		parallelMax = 6
-	}
-
-	if p.Parallel.Workers < 1 || p.Parallel.Workers > parallelMax {
-		errs = append(errs, fmt.Errorf("parallel.workers (%d) must be between 1 and %d", p.Parallel.Workers, parallelMax))
-	}
-	if strings.TrimSpace(p.Parallel.Reason) == "" {
-		errs = append(errs, errors.New("parallel.reason must not be empty"))
-	}
-
-	if len(p.Tasks) == 0 {
-		errs = append(errs, errors.New("plan must contain at least one task"))
-		return errs
-	}
-
-	seenIDs := make(map[string]int, len(p.Tasks))
-	var allTaskOwns []string
-
-	for i, t := range p.Tasks {
-		label := fmt.Sprintf("task[%d]", i)
-		if t.ID != "" {
-			label = fmt.Sprintf("task %q", t.ID)
-		}
-
-		if !TaskIDPattern.MatchString(t.ID) {
-			errs = append(errs, fmt.Errorf("%s: invalid ID %q (must match %s)", label, t.ID, TaskIDPattern.String()))
-		} else if prev, dup := seenIDs[t.ID]; dup {
-			errs = append(errs, fmt.Errorf("duplicate task ID %q (tasks %d and %d)", t.ID, prev, i))
-		} else {
-			seenIDs[t.ID] = i
-		}
-
-		if strings.TrimSpace(t.Title) == "" {
-			errs = append(errs, fmt.Errorf("%s: title must not be empty", label))
-		}
-		if strings.TrimSpace(t.Description) == "" {
-			errs = append(errs, fmt.Errorf("%s: description must not be empty", label))
-		}
-		if len(t.Owns) == 0 {
-			errs = append(errs, fmt.Errorf("%s: owns must not be empty", label))
-		}
-		for _, g := range t.Owns {
-			if err := ValidateGlob(g); err != nil {
-				errs = append(errs, fmt.Errorf("%s: invalid owns glob %q: %w", label, g, err))
-			} else {
-				allTaskOwns = append(allTaskOwns, g)
-			}
-		}
-		if t.Size != "small" && t.Size != "large" {
-			errs = append(errs, fmt.Errorf("%s: size %q must be \"small\" or \"large\"", label, t.Size))
-		}
-		for _, secRef := range t.SpecSections {
-			if _, ok := FindSection(opts.TOC, secRef); !ok {
-				errs = append(errs, fmt.Errorf("%s: spec_sections entry %q not found in spec TOC", label, secRef))
-			}
-		}
-		if opts.ResolveModel != nil && strings.TrimSpace(t.Model) != "" {
-			if err := opts.ResolveModel(t.Model); err != nil {
-				errs = append(errs, fmt.Errorf("%s: model %q failed to resolve: %w", label, t.Model, err))
-			}
-		}
-	}
-
-	// Contract validation
-	if p.Contract != nil {
-		for _, g := range p.Contract.Owns {
-			if err := ValidateGlob(g); err != nil {
-				errs = append(errs, fmt.Errorf("contract.owns: invalid glob %q: %w", g, err))
-			}
-		}
-		for _, g := range p.Contract.Scaffolds {
-			if err := ValidateGlob(g); err != nil {
-				errs = append(errs, fmt.Errorf("contract.scaffolds: invalid glob %q: %w", g, err))
-			}
-		}
-
-		// contract.owns vs contract.scaffolds disjointness
-		for _, co := range p.Contract.Owns {
-			for _, sc := range p.Contract.Scaffolds {
-				if globsOverlap(co, sc, opts.RepoFiles) {
-					errs = append(errs, fmt.Errorf("contract.owns %q overlaps with contract.scaffolds %q", co, sc))
-				}
-			}
-		}
-
-		// contract.owns vs task.owns disjointness
-		for _, co := range p.Contract.Owns {
-			for _, t := range p.Tasks {
-				for _, to := range t.Owns {
-					if globsOverlap(co, to, opts.RepoFiles) {
-						errs = append(errs, fmt.Errorf("contract.owns %q overlaps with task %q owns %q", co, t.ID, to))
-					}
-				}
-			}
-		}
-
-		// contract.scaffolds must be covered by task owns
-		for _, sc := range p.Contract.Scaffolds {
-			if !GlobsCoverPattern(allTaskOwns, sc, opts.RepoFiles) {
-				errs = append(errs, fmt.Errorf("contract.scaffolds %q is not covered by any task's owns", sc))
-			}
-		}
-	}
-
-	// Pairwise task ownership disjointness
-	for i := 0; i < len(p.Tasks); i++ {
-		for j := i + 1; j < len(p.Tasks); j++ {
-			t1, t2 := p.Tasks[i], p.Tasks[j]
-			for _, g1 := range t1.Owns {
-				for _, g2 := range t2.Owns {
-					if globsOverlap(g1, g2, opts.RepoFiles) {
-						errs = append(errs, fmt.Errorf("task %q owns %q overlaps with task %q owns %q", t1.ID, g1, t2.ID, g2))
-					}
-				}
-			}
-		}
-	}
-
-	// Dependencies and waves
-	if _, err := ComputeWaves(p); err != nil {
-		errs = append(errs, err)
-	}
-
-	return errs
+// Hold records an active quota hold on a subscription plan key.
+type Hold struct {
+	PlanKey string    `json:"plan_key"`
+	Until   time.Time `json:"until"`
+	Reason  string    `json:"reason,omitempty"`
+	Source  string    `json:"source,omitempty"`
 }
 
-func globsOverlap(a, b string, repoFiles []string) bool {
-	if GlobsIntersect(a, b) {
-		return true
+// RunConfig stores the run's effective options.
+type RunConfig struct {
+	WorkerPool      []string `json:"worker_pool"`
+	CheckOverride   string   `json:"check_override,omitempty"`
+	Parallel        int      `json:"parallel"`
+	FixRounds       int      `json:"fix_rounds"`
+	TurnTimeoutSec  int      `json:"turn_timeout_sec,omitempty"`
+	CheckTimeoutSec int      `json:"check_timeout_sec,omitempty"`
+}
+
+// RunState is persisted atomically to ~/.local/state/relay/teams/<id>/run.json.
+type RunState struct {
+	ID                  string                `json:"id"`
+	Repo                string                `json:"repo"`
+	BaseBranch          string                `json:"base_branch"`
+	BaseCommit          string                `json:"base_commit"`
+	IntegrationBranch   string                `json:"integration_branch"`
+	IntegrationWorktree string                `json:"integration_worktree"`
+	Backend             string                `json:"backend"` // pinned "hc" or "headless"
+	Summary             string                `json:"summary,omitempty"`
+	Config              RunConfig             `json:"config"`
+	Phase               string                `json:"phase"`
+	CurrentWave         int                   `json:"current_wave,omitempty"`
+	TotalWaves          int                   `json:"total_waves,omitempty"`
+	NeedsYouReason      string                `json:"needs_you_reason,omitempty"`
+	Tasks               map[string]*TaskState `json:"tasks,omitempty"`
+	Holds               map[string]Hold       `json:"holds,omitempty"`
+	MainRepoWarning     string                `json:"main_repo_warning,omitempty"`
+	CreatedAt           time.Time             `json:"created_at"`
+	UpdatedAt           time.Time             `json:"updated_at"`
+	FinishedAt          *time.Time            `json:"finished_at,omitempty"`
+}
+
+// TaskState tracks runtime execution of one TaskSpec.
+type TaskState struct {
+	ID             string            `json:"id"`
+	Title          string            `json:"title,omitempty"`
+	Wave           int               `json:"wave"`
+	Status         string            `json:"status"`
+	Model          ModelRef          `json:"model"`
+	SwitchedFrom   string            `json:"switched_from,omitempty"`
+	Session        string            `json:"session,omitempty"`
+	Attempt        int               `json:"attempt,omitempty"`
+	Worktree       string            `json:"worktree,omitempty"`
+	Branch         string            `json:"branch,omitempty"`
+	BaseCommit     string            `json:"base_commit,omitempty"`
+	FixRounds      int               `json:"fix_rounds,omitempty"`
+	PendingRequest string            `json:"pending_request,omitempty"`
+	BlockedOnce    bool              `json:"blocked_once,omitempty"`
+	Diff           *race.DiffStat    `json:"diff,omitempty"`
+	Check          *race.CheckResult `json:"check,omitempty"`
+	LastMessage    string            `json:"last_message,omitempty"`
+	LastError      string            `json:"last_error,omitempty"`
+	InputTokens    int               `json:"input_tokens,omitempty"`
+	OutputTokens   int               `json:"output_tokens,omitempty"`
+	CostUSD        float64           `json:"cost_usd,omitempty"`
+	StartedAt      *time.Time        `json:"started_at,omitempty"`
+	FinishedAt     *time.Time        `json:"finished_at,omitempty"`
+}
+
+// PathMatcher tests whether a repo-relative slash path matches a glob pattern.
+type PathMatcher func(pattern, path string) bool
+
+// Spawner, Sender, Killer abstract backend calls for testing.
+type Spawner func(ctx context.Context, cfg *config.Config, opts backend.SpawnOpts) (*backend.TurnResult, error)
+type Sender func(ctx context.Context, cfg *config.Config, opts backend.SendOpts) (*backend.TurnResult, error)
+type Killer func(name string) error
+
+// Dir returns <state.Dir()>/teams.
+func Dir() (string, error) {
+	base, err := state.Dir()
+	if err != nil {
+		return "", err
 	}
-	for _, f := range repoFiles {
-		if MatchGlob(a, f) && MatchGlob(b, f) {
+	return filepath.Join(base, "teams"), nil
+}
+
+// ValidateID checks a run ID against the canonical session-name grammar.
+func ValidateID(id string) error { return state.ValidateName(id) }
+
+// RunDir returns <state.Dir()>/teams/<id> for a valid run ID.
+func RunDir(id string) (string, error) {
+	if err := ValidateID(id); err != nil {
+		return "", err
+	}
+	dir, err := Dir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, id), nil
+}
+
+// GenerateID creates a short unique run ID like "t4k2".
+func GenerateID() (string, error) {
+	var b [2]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", fmt.Errorf("generate team run id: %w", err)
+	}
+	return "t" + hex.EncodeToString(b[:])[:3], nil
+}
+
+// PlanKey maps (brand, model) to the subscription quota pool it draws from.
+func PlanKey(brand, model string) string {
+	b := strings.ToLower(strings.TrimSpace(brand))
+	m := strings.ToLower(strings.TrimSpace(model))
+	switch b {
+	case "claude":
+		return "claude"
+	case "codex":
+		return "chatgpt"
+	case "opencode":
+		return "opencode-go"
+	case "agy":
+		if strings.Contains(m, "gemini") {
+			return "agy-gemini"
+		}
+		return "agy-3p"
+	case "pi":
+		if strings.HasPrefix(m, "openai-codex/") {
+			return "chatgpt"
+		}
+		if strings.HasPrefix(m, "google-ai-ultra/") {
+			return "google-ultra"
+		}
+		if strings.HasPrefix(m, "opencode-go/") {
+			return "opencode-go"
+		}
+		if prov, _, ok := strings.Cut(m, "/"); ok && prov != "" {
+			return "pi:" + prov
+		}
+	}
+	if prov, _, ok := strings.Cut(m, "/"); ok && prov != "" {
+		return b + ":" + prov
+	}
+	return b
+}
+
+// ParseWorkerSpec resolves a worker spec of the form `brand[:model|alias][@effort]`
+// (or a bare alias resolved across config.BrandOrder).
+func ParseWorkerSpec(cfg *config.Config, raw string) (ModelRef, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ModelRef{}, errors.New("empty worker model spec")
+	}
+	name, effOverride, hasEff := strings.Cut(s, "@")
+	name = strings.TrimSpace(name)
+	effOverride = strings.TrimSpace(effOverride)
+	if name == "" || (hasEff && (effOverride == "" || strings.Contains(effOverride, "@"))) {
+		return ModelRef{}, fmt.Errorf("invalid worker spec %q", raw)
+	}
+
+	var brand, requested string
+	if left, right, hasColon := strings.Cut(name, ":"); hasColon {
+		nb, err := config.NormalizeBrand(left)
+		if err != nil {
+			return ModelRef{}, err
+		}
+		brand, requested = nb, strings.TrimSpace(right)
+	} else if nb, err := config.NormalizeBrand(name); err == nil {
+		brand = nb
+	} else {
+		// Bare alias lookup across canonical brand order.
+		low := strings.ToLower(name)
+		for _, b := range config.BrandOrder {
+			bc, ok := cfg.Brands[b]
+			if !ok {
+				continue
+			}
+			if _, ok := bc.Aliases[low]; ok || slices.Contains(bc.Models, name) {
+				brand, requested = b, name
+				break
+			}
+		}
+		if brand == "" {
+			return ModelRef{}, fmt.Errorf("unknown model or agent %q (use brand[:model[@effort]])", raw)
+		}
+	}
+
+	model, err := cfg.ResolveModel(brand, requested)
+	if err != nil {
+		return ModelRef{}, err
+	}
+	var effort string
+	if hasEff {
+		effort, err = cfg.ValidateEffort(brand, model, effOverride)
+		if err != nil {
+			return ModelRef{}, err
+		}
+	} else {
+		effort = cfg.ResolveEffort(brand, model, "")
+	}
+
+	display := model
+	if requested != "" {
+		if target, ok := cfg.Brands[brand].Aliases[strings.ToLower(requested)]; ok && target == model {
+			display = strings.ToLower(requested)
+		}
+	}
+	spec := brand + ":" + display
+	if hasEff {
+		spec += "@" + effort
+	}
+	return ModelRef{
+		Spec:    spec,
+		Brand:   brand,
+		Model:   model,
+		Effort:  effort,
+		PlanKey: PlanKey(brand, model),
+	}, nil
+}
+
+// ParseWorkerPool parses a list of comma-separated worker specs into resolved ModelRefs.
+func ParseWorkerPool(cfg *config.Config, raw []string) ([]ModelRef, error) {
+	var out []ModelRef
+	seen := map[string]bool{}
+	for _, entry := range raw {
+		for _, part := range strings.Split(entry, ",") {
+			part = strings.TrimSpace(part)
+			if part == "" {
+				continue
+			}
+			ref, err := ParseWorkerSpec(cfg, part)
+			if err != nil {
+				return nil, err
+			}
+			key := ref.Brand + "\x00" + ref.Model + "\x00" + ref.Effort
+			if !seen[key] {
+				seen[key] = true
+				out = append(out, ref)
+			}
+		}
+	}
+	if len(out) == 0 {
+		return nil, errors.New("worker pool is empty (pass --workers brand[:model],...)")
+	}
+	return out, nil
+}
+
+// ---- compact glob engine (exact paths, dir/**, single-segment *, {a,b} braces) ----
+
+func normalizeRelPath(p string) string {
+	p = strings.TrimSpace(strings.ReplaceAll(p, "\\", "/"))
+	p = strings.TrimPrefix(p, "./")
+	p = strings.TrimSuffix(p, "/")
+	return p
+}
+
+// ExpandBraces expands `{a,b}` alternatives (recursively for multiple/nested braces).
+func ExpandBraces(pattern string) ([]string, error) {
+	p := normalizeRelPath(pattern)
+	if p == "" {
+		return nil, errors.New("empty glob pattern")
+	}
+	if strings.HasPrefix(p, "/") || slices.Contains(strings.Split(p, "/"), "..") {
+		return nil, fmt.Errorf("invalid repo-relative glob %q", pattern)
+	}
+	return expandBracesRec(p, 0)
+}
+
+func expandBracesRec(p string, depth int) ([]string, error) {
+	if depth > 8 {
+		return nil, fmt.Errorf("brace expansion too deep in %q", p)
+	}
+	open := strings.IndexByte(p, '{')
+	if open < 0 {
+		if strings.ContainsRune(p, '}') {
+			return nil, fmt.Errorf("unmatched '}' in %q", p)
+		}
+		return []string{p}, nil
+	}
+	lvl, closeIdx := 0, -1
+	var alts []string
+	start := open + 1
+	for i := open; i < len(p); i++ {
+		switch p[i] {
+		case '{':
+			lvl++
+		case '}':
+			lvl--
+			if lvl == 0 {
+				alts = append(alts, p[start:i])
+				closeIdx = i
+			}
+		case ',':
+			if lvl == 1 {
+				alts = append(alts, p[start:i])
+				start = i + 1
+			}
+		}
+		if closeIdx >= 0 {
+			break
+		}
+	}
+	if closeIdx < 0 || len(alts) == 0 {
+		return nil, fmt.Errorf("unclosed '{' in %q", p)
+	}
+	prefix, suffix := p[:open], p[closeIdx+1:]
+	var out []string
+	for _, alt := range alts {
+		expanded, err := expandBracesRec(prefix+alt+suffix, depth+1)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, expanded...)
+	}
+	return out, nil
+}
+
+// MatchGlob reports whether repo-relative path relPath matches pattern.
+func MatchGlob(pattern, relPath string) bool {
+	rel := normalizeRelPath(relPath)
+	if rel == "" {
+		return false
+	}
+	alts, err := ExpandBraces(pattern)
+	if err != nil {
+		return false
+	}
+	relSegs := strings.Split(rel, "/")
+	for _, alt := range alts {
+		if matchSegments(strings.Split(alt, "/"), relSegs) {
 			return true
 		}
 	}
 	return false
 }
 
-// ComputeWaves validates task dependencies (existence, no self-deps, acyclic)
-// and sets 1-indexed Wave on every task. Returns total wave count.
-func ComputeWaves(p *Plan) (int, error) {
-	if p == nil || len(p.Tasks) == 0 {
-		return 0, errors.New("plan has no tasks")
+func matchSegments(pat, segs []string) bool {
+	if len(pat) == 0 {
+		return len(segs) == 0
 	}
+	if pat[0] == "**" {
+		if len(pat) == 1 {
+			return true
+		}
+		for i := 0; i <= len(segs); i++ {
+			if matchSegments(pat[1:], segs[i:]) {
+				return true
+			}
+		}
+		return false
+	}
+	if len(segs) == 0 {
+		return false
+	}
+	ok, err := path.Match(pat[0], segs[0])
+	if err != nil || !ok {
+		return false
+	}
+	return matchSegments(pat[1:], segs[1:])
+}
 
-	idxByID := make(map[string]int, len(p.Tasks))
-	for i, t := range p.Tasks {
-		if t.ID != "" {
-			if _, exists := idxByID[t.ID]; !exists {
-				idxByID[t.ID] = i
+// GlobsIntersect reports whether two glob patterns can match any common path.
+func GlobsIntersect(a, b string) bool {
+	as, errA := ExpandBraces(a)
+	bs, errB := ExpandBraces(b)
+	if errA != nil || errB != nil {
+		return false
+	}
+	for _, pa := range as {
+		sa := strings.Split(pa, "/")
+		for _, pb := range bs {
+			if segsIntersect(sa, strings.Split(pb, "/")) {
+				return true
 			}
 		}
 	}
+	return false
+}
 
-	// Validate references and self-dependencies first.
-	for _, t := range p.Tasks {
-		for _, dep := range t.DependsOn {
-			if dep == t.ID {
-				return 0, fmt.Errorf("task %q depends on itself", t.ID)
-			}
-			if _, ok := idxByID[dep]; !ok {
-				return 0, fmt.Errorf("task %q depends on unknown task %q", t.ID, dep)
-			}
+func segsIntersect(a, b []string) bool {
+	if len(a) == 0 && len(b) == 0 {
+		return true
+	}
+	if len(a) > 0 && a[0] == "**" {
+		if len(a) == 1 {
+			return true
+		}
+		// ** matches 0 or more segments
+		if segsIntersect(a[1:], b) {
+			return true
+		}
+		if len(b) > 0 && segsIntersect(a, b[1:]) {
+			return true
+		}
+		return false
+	}
+	if len(b) > 0 && b[0] == "**" {
+		return segsIntersect(b, a)
+	}
+	if len(a) == 0 || len(b) == 0 {
+		return false
+	}
+	if !atomIntersects(a[0], b[0]) {
+		return false
+	}
+	return segsIntersect(a[1:], b[1:])
+}
+
+// atomIntersects checks whether two single-segment glob atoms (literal + '*') can match a common string.
+func atomIntersects(a, b string) bool {
+	if a == b || a == "*" || b == "*" {
+		return true
+	}
+	aWild := strings.ContainsAny(a, "*?")
+	bWild := strings.ContainsAny(b, "*?")
+	if !aWild && !bWild {
+		return a == b
+	}
+	if !aWild {
+		ok, _ := path.Match(b, a)
+		return ok
+	}
+	if !bWild {
+		ok, _ := path.Match(a, b)
+		return ok
+	}
+	// Both contain wildcards: check compatible literal prefix and suffix.
+	aPre, _, _ := strings.Cut(a, "*")
+	bPre, _, _ := strings.Cut(b, "*")
+	minPre := min(len(aPre), len(bPre))
+	if aPre[:minPre] != bPre[:minPre] {
+		return false
+	}
+	aSuf := a[strings.LastIndex(a, "*")+1:]
+	bSuf := b[strings.LastIndex(b, "*")+1:]
+	minSuf := min(len(aSuf), len(bSuf))
+	return aSuf[len(aSuf)-minSuf:] == bSuf[len(bSuf)-minSuf:]
+}
+
+// ---- plan parsing & validation ----
+
+// ParsePlan decodes a plan.json payload.
+func ParsePlan(raw []byte) (*Plan, error) {
+	var p Plan
+	if err := json.Unmarshal(raw, &p); err != nil {
+		return nil, fmt.Errorf("parse plan.json: %w", err)
+	}
+	return &p, nil
+}
+
+// ValidatePlan validates task IDs, disjoint ownership, acyclic dependencies
+// (computing 1-indexed waves), and optional per-task model specs.
+func ValidatePlan(p *Plan, cfg *config.Config) error {
+	if p == nil {
+		return errors.New("plan is nil")
+	}
+	if len(p.Tasks) == 0 {
+		return errors.New("plan has no tasks")
+	}
+	var errs []error
+	for _, g := range p.Frozen {
+		if _, err := ExpandBraces(g); err != nil {
+			errs = append(errs, fmt.Errorf("frozen glob %q: %w", g, err))
 		}
 	}
-
-	// Build adjacency list: dep -> dependents, plus in-degrees.
-	inDeg := make([]int, len(p.Tasks))
-	dependents := make([][]int, len(p.Tasks))
-	for i, t := range p.Tasks {
-		seenDep := make(map[string]bool)
-		for _, dep := range t.DependsOn {
-			if seenDep[dep] {
-				continue
-			}
-			seenDep[dep] = true
-			depIdx := idxByID[dep]
-			dependents[depIdx] = append(dependents[depIdx], i)
-			inDeg[i]++
-		}
-	}
-
-	waves := make([]int, len(p.Tasks))
-	var queue []int
-	for i, deg := range inDeg {
-		if deg == 0 {
-			waves[i] = 1
-			queue = append(queue, i)
-		}
-	}
-
-	visited := 0
-	maxWave := 0
-	for len(queue) > 0 {
-		cur := queue[0]
-		queue = queue[1:]
-		visited++
-		if waves[cur] > maxWave {
-			maxWave = waves[cur]
-		}
-		for _, nxt := range dependents[cur] {
-			if waves[cur]+1 > waves[nxt] {
-				waves[nxt] = waves[cur] + 1
-			}
-			inDeg[nxt]--
-			if inDeg[nxt] == 0 {
-				queue = append(queue, nxt)
-			}
-		}
-	}
-
-	if visited != len(p.Tasks) {
-		return 0, errors.New("task dependency cycle detected")
-	}
-
+	seenID := map[string]bool{}
 	for i := range p.Tasks {
-		p.Tasks[i].Wave = waves[i]
-	}
-	return maxWave, nil
-}
-
-// DetectDefaultCheck inspects repoRoot for common project manifests and returns
-// a sensible default test/build check command, or "" if none is detected.
-func DetectDefaultCheck(repoRoot string) string {
-	if repoRoot == "" {
-		return ""
-	}
-	exists := func(name string) bool {
-		_, err := os.Stat(filepath.Join(repoRoot, name))
-		return err == nil
-	}
-
-	if exists("go.mod") {
-		return "go build ./... && go vet ./... && go test ./..."
-	}
-	if exists("Cargo.toml") {
-		return "cargo test"
-	}
-	if exists("package.json") {
-		switch {
-		case exists("pnpm-lock.yaml"):
-			return "pnpm test"
-		case exists("yarn.lock"):
-			return "yarn test"
-		case exists("bun.lockb") || exists("bun.lock"):
-			return "bun test"
-		default:
-			return "npm test"
+		t := &p.Tasks[i]
+		if !TaskIDPattern.MatchString(t.ID) {
+			errs = append(errs, fmt.Errorf("task %q: ID must match %s", t.ID, TaskIDPattern.String()))
 		}
-	}
-	if exists("pyproject.toml") || exists("pytest.ini") || exists("setup.py") {
-		return "pytest"
-	}
-	if exists("Makefile") {
-		return "make test"
-	}
-	return ""
-}
-
-// BuildRepoOverview generates a concise repository summary (detected check,
-// recent git log, and capped file tree with sizes) for the Lead's planning prompt.
-func BuildRepoOverview(repoRoot string) string {
-	var b strings.Builder
-
-	if check := DetectDefaultCheck(repoRoot); check != "" {
-		fmt.Fprintf(&b, "Detected default check: `%s`\n\n", check)
-	}
-
-	if logOut := gitLogOneline(repoRoot, 20); logOut != "" {
-		b.WriteString("Recent commits:\n```\n")
-		b.WriteString(logOut)
-		if !strings.HasSuffix(logOut, "\n") {
-			b.WriteByte('\n')
+		if t.ID == "lead" || t.ID == "reviewer" {
+			errs = append(errs, fmt.Errorf("task %q: reserved task ID", t.ID))
 		}
-		b.WriteString("```\n\n")
-	}
-
-	files := listRepoFilesWithSizes(repoRoot, 200)
-	if len(files) > 0 {
-		b.WriteString("Repository files:\n```\n")
-		for _, f := range files {
-			b.WriteString(f)
-			b.WriteByte('\n')
+		if seenID[t.ID] {
+			errs = append(errs, fmt.Errorf("duplicate task ID %q", t.ID))
 		}
-		b.WriteString("```\n")
-	}
-
-	return strings.TrimSpace(b.String())
-}
-
-func gitLogOneline(repoRoot string, n int) string {
-	cmd := backend.GitCmd(repoRoot, "log", fmt.Sprintf("-n%d", n), "--oneline")
-	out, err := cmd.Output()
-	if err != nil {
-		return ""
-	}
-	return strings.TrimSpace(string(out))
-}
-
-func listRepoFilesWithSizes(repoRoot string, maxFiles int) []string {
-	if repoRoot == "" {
-		return nil
-	}
-
-	var relPaths []string
-	cmd := backend.GitCmd(repoRoot, "ls-files")
-	if out, err := cmd.Output(); err == nil {
-		for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
-			if line != "" {
-				relPaths = append(relPaths, filepath.ToSlash(line))
+		seenID[t.ID] = true
+		if strings.TrimSpace(t.Description) == "" {
+			errs = append(errs, fmt.Errorf("task %q: empty description", t.ID))
+		}
+		if len(t.Owns) == 0 {
+			errs = append(errs, fmt.Errorf("task %q: owns must not be empty", t.ID))
+		}
+		for _, g := range t.Owns {
+			if _, err := ExpandBraces(g); err != nil {
+				errs = append(errs, fmt.Errorf("task %q owns %q: %w", t.ID, g, err))
 			}
-		}
-	} else {
-		_ = filepath.WalkDir(repoRoot, func(p string, d fs.DirEntry, err error) error {
-			if err != nil {
-				return nil
-			}
-			name := d.Name()
-			if d.IsDir() {
-				if name == ".git" || name == "node_modules" || name == "vendor" {
-					return filepath.SkipDir
+			for _, f := range p.Frozen {
+				if GlobsIntersect(g, f) {
+					errs = append(errs, fmt.Errorf("task %q owns %q overlaps frozen path %q", t.ID, g, f))
 				}
-				return nil
 			}
-			rel, relErr := filepath.Rel(repoRoot, p)
-			if relErr == nil {
-				relPaths = append(relPaths, filepath.ToSlash(rel))
+		}
+		if cfg != nil && strings.TrimSpace(t.Model) != "" {
+			if _, err := ParseWorkerSpec(cfg, t.Model); err != nil {
+				errs = append(errs, fmt.Errorf("task %q model %q: %w", t.ID, t.Model, err))
 			}
-			return nil
-		})
+		}
 	}
-
-	sort.Strings(relPaths)
-	truncated := false
-	if len(relPaths) > maxFiles {
-		relPaths = relPaths[:maxFiles]
-		truncated = true
+	// Pairwise disjoint ownership across tasks.
+	for i := 0; i < len(p.Tasks); i++ {
+		for j := i + 1; j < len(p.Tasks); j++ {
+			for _, gi := range p.Tasks[i].Owns {
+				for _, gj := range p.Tasks[j].Owns {
+					if GlobsIntersect(gi, gj) {
+						errs = append(errs, fmt.Errorf("ownership overlap between %q (%s) and %q (%s)", p.Tasks[i].ID, gi, p.Tasks[j].ID, gj))
+					}
+				}
+			}
+		}
 	}
+	if _, err := ComputeWaves(p); err != nil {
+		errs = append(errs, err)
+	}
+	return errors.Join(errs...)
+}
 
-	lines := make([]string, 0, len(relPaths)+1)
-	for _, rel := range relPaths {
-		info, err := os.Stat(filepath.Join(repoRoot, filepath.FromSlash(rel)))
+// ComputeWaves verifies depends_on references and acyclicity, setting 1-indexed Wave on every task.
+func ComputeWaves(p *Plan) (int, error) {
+	byID := make(map[string]*TaskSpec, len(p.Tasks))
+	for i := range p.Tasks {
+		byID[p.Tasks[i].ID] = &p.Tasks[i]
+		p.Tasks[i].Wave = 0
+	}
+	const (
+		unvisited = 0
+		visiting  = 1
+		visited   = 2
+	)
+	color := make(map[string]int, len(p.Tasks))
+	var dfs func(id string) (int, error)
+	dfs = func(id string) (int, error) {
+		switch color[id] {
+		case visiting:
+			return 0, fmt.Errorf("dependency cycle involving task %q", id)
+		case visited:
+			return byID[id].Wave, nil
+		}
+		color[id] = visiting
+		t := byID[id]
+		wave := 1
+		for _, dep := range t.DependsOn {
+			if dep == id {
+				return 0, fmt.Errorf("task %q depends on itself", id)
+			}
+			if byID[dep] == nil {
+				return 0, fmt.Errorf("task %q depends on unknown task %q", id, dep)
+			}
+			dw, err := dfs(dep)
+			if err != nil {
+				return 0, err
+			}
+			if dw+1 > wave {
+				wave = dw + 1
+			}
+		}
+		t.Wave = wave
+		color[id] = visited
+		return wave, nil
+	}
+	total := 0
+	for i := range p.Tasks {
+		w, err := dfs(p.Tasks[i].ID)
 		if err != nil {
-			lines = append(lines, rel)
-			continue
+			return 0, err
 		}
-		lines = append(lines, fmt.Sprintf("%s (%dB)", rel, info.Size()))
+		if w > total {
+			total = w
+		}
 	}
-	if truncated {
-		lines = append(lines, fmt.Sprintf("... (truncated at %d files)", maxFiles))
-	}
-	return lines
+	return total, nil
 }
 
-// BuildPlanningPrompt constructs the Lead's Turn 1 prompt for producing plan.json.
-func BuildPlanningPrompt(spec *Spec, overview string, parallelMax int) string {
-	if parallelMax <= 0 {
-		parallelMax = 6
-	}
+// ---- worker prompts ----
 
+// BuildWorkerBrief generates the deterministic prompt for one worker task.
+func BuildWorkerBrief(runID string, plan *Plan, task TaskSpec) string {
 	var b strings.Builder
-	b.WriteString("You are the Lead for a `relay team` run. Produce an execution plan as JSON.\n\n")
-	fmt.Fprintf(&b, "Write the JSON plan to `%s` in the current worktree (or return it in a ```json fenced block).\n\n", StagingPlanFile)
-
-	b.WriteString("## Plan schema & rules\n")
-	b.WriteString("- `version`: `1`\n")
-	b.WriteString("- `summary`: concise 1-line summary\n")
-	b.WriteString("- `parallel`: `{\"workers\": <N>, \"reason\": \"...\"}`:\n")
-	fmt.Fprintf(&b, "  - `1 <= workers <= %d` (3 is the normal choice; 1-2 for small work; >3 only when cleanly separable).\n", parallelMax)
-	b.WriteString("  - Prefer fewer, larger tasks over many tiny ones.\n")
-	b.WriteString("- `check`: global build/test command run after each wave merge\n")
-	b.WriteString("- `contract` (optional; omit for small prompt-driven tasks that need no shared types/stubs):\n")
-	b.WriteString("  - `description`, `owns` (frozen read-only paths), `scaffolds` (optional initial stubs covered by some task's `owns`), `check`\n")
-	b.WriteString("- `tasks`: list of tasks, each with:\n")
-	b.WriteString("  - `id`: unique, <= 20 chars, matching `^[a-z0-9][a-z0-9_-]{0,19}$`\n")
-	b.WriteString("  - `title`, `description`, `owns` (non-empty glob list), `reads`, `spec_sections`, `depends_on`, `size` (`\"small\"` or `\"large\"`), `check`\n")
-	b.WriteString("- All `owns` globs across `contract.owns` and every task must be pairwise disjoint.\n")
-	b.WriteString("- Glob syntax: exact paths, `dir/**`, single-segment `*`, and `{a,b}` braces only.\n\n")
-
-	if overview != "" {
-		b.WriteString("## Repository overview\n")
-		b.WriteString(overview)
-		b.WriteString("\n\n")
+	title := task.Title
+	if title == "" {
+		title = task.ID
 	}
-
-	if spec != nil {
-		if len(spec.TOC) > 0 {
-			b.WriteString("## Spec TOC (use IDs like S1, S2.1 in `spec_sections`)\n")
-			b.WriteString(FormatTOC(spec.TOC))
-			b.WriteString("\n\n")
-		}
-		b.WriteString("## Spec\n")
-		b.WriteString(spec.Content)
-		b.WriteByte('\n')
+	fmt.Fprintf(&b, "# Task: %s — %s (team %s, wave %d)\n", task.ID, title, runID, task.Wave)
+	fmt.Fprintf(&b, "You own ONLY: %s\n", strings.Join(task.Owns, ", "))
+	if len(plan.Frozen) > 0 {
+		fmt.Fprintf(&b, "Read-only frozen paths (do not edit): %s\n", strings.Join(plan.Frozen, ", "))
 	}
-
-	return b.String()
-}
-
-// BuildContractPrompt constructs the Lead's Turn 2 prompt to write the shared contract.
-func BuildContractPrompt(plan *Plan) string {
-	var b strings.Builder
-	b.WriteString("The plan has been approved. Now write the shared contract in the integration worktree.\n\n")
-
-	if plan != nil && plan.Contract != nil {
-		if plan.Contract.Description != "" {
-			fmt.Fprintf(&b, "## Contract goal\n%s\n\n", plan.Contract.Description)
-		}
-		if len(plan.Contract.Owns) > 0 {
-			fmt.Fprintf(&b, "- Frozen contract files you own: %s\n", strings.Join(plan.Contract.Owns, ", "))
-		}
-		if len(plan.Contract.Scaffolds) > 0 {
-			fmt.Fprintf(&b, "- Initial replaceable stubs: %s\n", strings.Join(plan.Contract.Scaffolds, ", "))
-		}
-		if plan.Contract.Check != "" {
-			fmt.Fprintf(&b, "- Verify with: `%s`\n", plan.Contract.Check)
-		}
+	if len(task.Reads) > 0 {
+		fmt.Fprintf(&b, "Helpful context to read: %s\n", strings.Join(task.Reads, ", "))
 	}
-
+	fmt.Fprintf(&b, "\n## Your task\n%s\n", strings.TrimSpace(task.Description))
 	b.WriteString("\n## Rules\n")
-	b.WriteString("- Only create or modify files matching `contract.owns` or `contract.scaffolds`.\n")
-	b.WriteString("- Ensure the contract compiles/passes its check cleanly before finishing.\n")
+	fmt.Fprintf(&b, "- Edit ONLY files matching your owned paths. Need a change outside them? Write it as a bullet list in `%s` (in the repo root) with the reason.\n", RequestsFile)
+	if strings.TrimSpace(task.Check) != "" {
+		fmt.Fprintf(&b, "- Run your check and make sure it passes: `%s`\n", task.Check)
+	}
+	b.WriteString("- Commit your changes cleanly when done.\n")
+	b.WriteString("- Final message: what you built, how you verified it, and anything uncertain.\n")
 	return b.String()
+}
+
+// BuildHandoverBrief wraps the original brief for a replacement worker continuing in the same worktree.
+func BuildHandoverBrief(origBrief, baseCommit, prevModel, lastMessage string) string {
+	var b strings.Builder
+	b.WriteString(strings.TrimSpace(origBrief))
+	b.WriteString("\n\n## Handover context\n")
+	fmt.Fprintf(&b, "A previous worker (%s) already made progress in this worktree. Inspect `git diff %s` and `git log -n 5` before editing.\n", prevModel, baseCommit)
+	if msg := strings.TrimSpace(lastMessage); msg != "" {
+		if len(msg) > 1200 {
+			msg = msg[:1200] + "…"
+		}
+		fmt.Fprintf(&b, "Previous worker's last message:\n%s\n", msg)
+	}
+	b.WriteString("Continue from its progress; do not redo finished work.\n")
+	return b.String()
+}
+
+// BuildFixBrief formats a check failure for a follow-up fix round on the same worker.
+func BuildFixBrief(task TaskSpec, checkCmd, failureOutput string, round int) string {
+	out := strings.TrimSpace(failureOutput)
+	if len(out) > 6000 {
+		out = out[len(out)-6000:]
+	}
+	return fmt.Sprintf("Check failed (fix round %d) for task %q.\nCommand: `%s`\n\nOutput:\n```\n%s\n```\n\nFix the failure strictly inside your owned files (%s), verify the check passes, and commit your fix.",
+		round, task.ID, checkCmd, out, strings.Join(task.Owns, ", "))
+}
+
+// BuildOwnershipViolationPrompt tells a worker to revert out-of-bounds edits.
+func BuildOwnershipViolationPrompt(violations []string) string {
+	return fmt.Sprintf("Ownership violation: you modified files outside your task's owned paths:\n- %s\n\nRevert those changes (`git checkout -- ...` / remove untracked files). If you need any of those files changed, add a bullet to `%s` explaining why.",
+		strings.Join(violations, "\n- "), RequestsFile)
 }

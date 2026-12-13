@@ -704,7 +704,6 @@ func TestFinishRunMerge(t *testing.T) {
 		BaseCommit:          base,
 		IntegrationBranch:   integBr,
 		IntegrationWorktree: integ,
-		LeadSession:         "t4k2-lead",
 		Tasks: map[string]*TaskState{
 			"cli": {ID: "cli", Session: "t4k2-cli", Worktree: wt, Branch: br},
 		},
@@ -731,7 +730,7 @@ func TestFinishRunMerge(t *testing.T) {
 	}
 
 	// Sessions killed, worktrees and branches gone.
-	if !contains(killed, "t4k2-lead") || !contains(killed, "t4k2-cli") {
+	if !contains(killed, "t4k2-cli") {
 		t.Errorf("killed sessions = %v, want lead and cli", killed)
 	}
 	if dirExists(integ) || dirExists(wt) {

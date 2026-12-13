@@ -22,7 +22,6 @@ type tab int
 const (
 	tabModels tab = iota
 	tabSessions
-	tabTeams
 )
 
 type pane int
@@ -65,7 +64,6 @@ type Model struct {
 	sessionIdx int
 
 	sessions []*state.Session
-	teams    teamTab
 
 	inputMode          inputMode
 	inputBuf           string
@@ -90,7 +88,6 @@ func newModel(cfg *config.Config) Model {
 	m := Model{
 		cfg:    cfg,
 		brands: cfg.OrderedBrands(),
-		teams:  newTeamTab(),
 	}
 	if st, err := state.Load(); err == nil && st != nil {
 		m.sessions = st.List()
@@ -102,7 +99,7 @@ func newModel(cfg *config.Config) Model {
 
 func (m Model) Init() tea.Cmd {
 	// Reconcile sessions asynchronously so a slow/stalled `hc` never freezes TUI startup.
-	return tea.Batch(runReconcileCmd(), m.teams.loadRunsCmd())
+	return runReconcileCmd()
 }
 
 func (m Model) currentBrandKey() string {
@@ -267,38 +264,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		} else {
 			m.setStatus(fmt.Sprintf("Returned from %s", msg.name))
 		}
-		if m.activeTab == tabTeams {
-			return m, tea.Batch(runReconcileCmd(), m.teams.loadRunsCmd())
-		}
 		return m, runReconcileCmd()
-
-	case teamRunsLoadedMsg:
-		if msg.err != nil {
-			if m.activeTab == tabTeams {
-				m.setErr("Load team runs: " + msg.err.Error())
-			}
-			return m, nil
-		}
-		m.teams.applyLoaded(msg)
-		return m, nil
-
-	case teamTickMsg:
-		if m.activeTab == tabTeams {
-			return m, tea.Batch(m.teams.loadRunsCmd(), teamTickCmd())
-		}
-		return m, nil
-
-	case planEditDoneMsg:
-		if m.teams.planView != nil {
-			if msg.err != nil {
-				m.setErr("Edit plan.json: " + msg.err.Error())
-			} else if err := m.teams.planView.reloadPlan(); err != nil {
-				m.setErr("Reload plan.json: " + err.Error())
-			} else {
-				m.setStatus("Reloaded plan.json")
-			}
-		}
-		return m, nil
 
 	case tea.KeyMsg:
 		// Clear kill-all confirmation on ANY intervening key other than 'K' (including global shortcuts).
@@ -309,25 +275,6 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 		if m.inputMode != inputNone {
 			return m.handleInputKey(msg)
-		}
-
-		if m.activeTab == tabTeams && m.teams.capturesGlobalKeys() {
-			if msg.String() == "ctrl+c" {
-				return m, tea.Quit
-			}
-			statusMsg, isErr, updatedCfg, cmd := m.teams.Update(msg, m.cfg)
-			if updatedCfg != nil {
-				m.cfg = updatedCfg
-				m.brands = updatedCfg.OrderedBrands()
-			}
-			if statusMsg != "" {
-				if isErr {
-					m.setErr(statusMsg)
-				} else {
-					m.setStatus(statusMsg)
-				}
-			}
-			return m, cmd
 		}
 
 		switch msg.String() {
@@ -352,45 +299,22 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			return m, nil
 		case "tab":
-			switch m.activeTab {
-			case tabModels:
+			if m.activeTab == tabModels {
 				m.activeTab = tabSessions
 				return m, runReconcileCmd()
-			case tabSessions:
-				m.activeTab = tabTeams
-				return m, tea.Batch(m.teams.loadRunsCmd(), teamTickCmd())
-			default:
-				m.activeTab = tabModels
-				return m, nil
 			}
+			m.activeTab = tabModels
+			return m, nil
 		case "1":
 			m.activeTab = tabModels
 			return m, nil
 		case "2":
 			m.activeTab = tabSessions
 			return m, runReconcileCmd()
-		case "3":
-			m.activeTab = tabTeams
-			return m, tea.Batch(m.teams.loadRunsCmd(), teamTickCmd())
 		}
 
 		if m.activeTab == tabModels {
 			return m.handleModelsKey(msg)
-		}
-		if m.activeTab == tabTeams {
-			statusMsg, isErr, updatedCfg, cmd := m.teams.Update(msg, m.cfg)
-			if updatedCfg != nil {
-				m.cfg = updatedCfg
-				m.brands = updatedCfg.OrderedBrands()
-			}
-			if statusMsg != "" {
-				if isErr {
-					m.setErr(statusMsg)
-				} else {
-					m.setStatus(statusMsg)
-				}
-			}
-			return m, cmd
 		}
 		return m.handleSessionsKey(msg)
 	}
@@ -786,21 +710,12 @@ func (m Model) viewHeader(totalW int, st themeStyles) string {
 		sessLabel = fmt.Sprintf("2 Sessions (%d/%d)", liveCount, len(m.sessions))
 	}
 
-	teamsLabel := "3 Teams"
-	if m.teams.needsAttention() {
-		teamsLabel = "3 Teams •"
-	}
-
 	t1 := st.inactiveTab.Render("1 Models & Aliases")
 	t2 := st.inactiveTab.Render(sessLabel)
-	t3 := st.inactiveTab.Render(teamsLabel)
-	switch m.activeTab {
-	case tabModels:
+	if m.activeTab == tabModels {
 		t1 = st.activeTab.Render("1 Models & Aliases")
-	case tabSessions:
+	} else {
 		t2 = st.activeTab.Render(sessLabel)
-	case tabTeams:
-		t3 = st.activeTab.Render(teamsLabel)
 	}
 
 	left := lipgloss.JoinHorizontal(lipgloss.Center,
@@ -809,8 +724,6 @@ func (m Model) viewHeader(totalW int, st themeStyles) string {
 		t1,
 		" ",
 		t2,
-		" ",
-		t3,
 	)
 
 	var badge string
@@ -838,8 +751,6 @@ func (m Model) View() string {
 
 	if m.activeTab == tabModels {
 		b.WriteString(m.viewModels(totalW, st))
-	} else if m.activeTab == tabTeams {
-		b.WriteString(m.teams.View(totalW, m.bodyInnerHeight(), st))
 	} else {
 		b.WriteString(m.viewSessions(totalW, st))
 	}
@@ -876,10 +787,6 @@ func (m Model) View() string {
 			st.renderKeyHint("q", "quit"),
 		}
 		b.WriteString(" " + strings.Join(hints, "  "))
-	} else if m.activeTab == tabTeams {
-		if !m.teams.capturesGlobalKeys() {
-			b.WriteString(" " + strings.Join(m.teams.footerHints(st), "  "))
-		}
 	} else {
 		attachDesc := "attach"
 		if len(m.sessions) > 0 && m.sessionIdx < len(m.sessions) {

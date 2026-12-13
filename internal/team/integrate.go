@@ -538,16 +538,9 @@ func checkBaseBranchClean(repo, baseBranch string) error {
 	return nil
 }
 
-// runSessionNames lists the run's live session names: lead, reviewer and each
-// task's session, in a deterministic order.
+// runSessionNames lists the run's task session names in deterministic order.
 func runSessionNames(run *RunState) []string {
-	names := make([]string, 0, len(run.Tasks)+2)
-	if run.LeadSession != "" {
-		names = append(names, run.LeadSession)
-	}
-	if run.ReviewerSession != "" {
-		names = append(names, run.ReviewerSession)
-	}
+	names := make([]string, 0, len(run.Tasks))
 	ids := make([]string, 0, len(run.Tasks))
 	for id := range run.Tasks {
 		ids = append(ids, id)
@@ -559,6 +552,45 @@ func runSessionNames(run *RunState) []string {
 		}
 	}
 	return names
+}
+
+// CleanRun kills task sessions, removes all worktrees and branches, and marks the run stopped.
+func CleanRun(run *RunState, killSession Killer) []string {
+	if run == nil {
+		return []string{"cleanup: nil run state"}
+	}
+	if killSession == nil {
+		killSession = backend.Kill
+	}
+	var warnings []string
+	for _, name := range runSessionNames(run) {
+		if err := killSession(name); err != nil && !errors.Is(err, state.ErrNotFound) {
+			warnings = append(warnings, fmt.Sprintf("kill %s: %v", name, err))
+		}
+	}
+	warnings = append(warnings, CleanupRunWorktrees(run, true)...)
+	now := time.Now().UTC()
+	run.Phase, run.FinishedAt, run.UpdatedAt = PhaseStopped, &now, now
+	if err := SaveRun(run); err != nil {
+		warnings = append(warnings, err.Error())
+	}
+	return warnings
+}
+
+// RunDiff shows task changes against the task base, or all integrated changes.
+func RunDiff(run *RunState, taskID string) (string, error) {
+	wt, base := run.IntegrationWorktree, run.BaseCommit
+	if taskID != "" {
+		ts := run.Tasks[taskID]
+		if ts == nil {
+			return "", fmt.Errorf("unknown task %q", taskID)
+		}
+		wt, base = ts.Worktree, ts.BaseCommit
+	}
+	if wt == "" {
+		return "", fmt.Errorf("no worktree for %q", taskID)
+	}
+	return race.DiffFull(wt, base)
 }
 
 func dirExists(p string) bool {

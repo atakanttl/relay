@@ -31,7 +31,6 @@ type Config struct {
 	DefaultTimeout int                    `json:"default_timeout"`
 	Theme          string                 `json:"theme,omitempty"`
 	Brands         map[string]BrandConfig `json:"brands"`
-	Team           TeamConfig             `json:"team,omitempty,omitzero"`
 }
 
 // Path returns $XDG_CONFIG_HOME/relay/config.json or ~/.config/relay/config.json.
@@ -55,7 +54,6 @@ func (c *Config) Clone() *Config {
 		DefaultTimeout: c.DefaultTimeout,
 		Theme:          c.Theme,
 		Brands:         make(map[string]BrandConfig, len(c.Brands)),
-		Team:           c.Team.clone(),
 	}
 	for k, b := range c.Brands {
 		bc := b
