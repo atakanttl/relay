@@ -22,7 +22,7 @@ type turnUsage struct {
 	CostUSD      float64
 }
 
-func spawnHeadless(brandCfg config.BrandConfig, opts SpawnOpts) (*TurnResult, bool, error) {
+func spawnHeadless(ctx context.Context, brandCfg config.BrandConfig, opts SpawnOpts) (*TurnResult, bool, error) {
 	start := time.Now()
 	gen := opts.generation
 
@@ -34,7 +34,19 @@ func spawnHeadless(brandCfg config.BrandConfig, opts SpawnOpts) (*TurnResult, bo
 		})
 	}
 
-	sessionID, text, usage, started, err := runHeadlessTurn(brandCfg, opts.Brand, opts.Model, opts.Effort, opts.CWD, "", opts.Prompt, opts.Timeout, opts.nextDepth, onStart)
+	var transcriptPath string
+	if opts.Brand == "pi" {
+		tp, tpErr := piTranscriptPath(opts.Name, opts.generation)
+		if tpErr != nil {
+			return nil, false, tpErr
+		}
+		transcriptPath = tp
+		_, _ = state.UpdateGeneration(opts.Name, gen, func(s *state.Session) {
+			s.TranscriptPath = tp
+		})
+	}
+
+	sessionID, text, usage, started, err := runHeadlessTurnCtx(ctx, brandCfg, opts.Brand, opts.Model, opts.Effort, opts.CWD, "", transcriptPath, opts.Prompt, opts.Timeout, opts.nextDepth, onStart)
 	if err != nil {
 		if started {
 			// Clear busy worker state if the session still exists; preserve record/worktree for recovery.
@@ -82,7 +94,7 @@ func spawnHeadless(brandCfg config.BrandConfig, opts SpawnOpts) (*TurnResult, bo
 	}, started, nil
 }
 
-func sendHeadless(brandCfg config.BrandConfig, sess *state.Session, opts SendOpts, nextDepth int) (*TurnResult, error) {
+func sendHeadless(ctx context.Context, brandCfg config.BrandConfig, sess *state.Session, opts SendOpts, nextDepth int) (*TurnResult, error) {
 	if sess.SessionID == "" {
 		return nil, fmt.Errorf("session %q has no stored headless session ID to resume", sess.Name)
 	}
@@ -97,7 +109,15 @@ func sendHeadless(brandCfg config.BrandConfig, sess *state.Session, opts SendOpt
 		})
 	}
 
-	sessionID, text, usage, _, err := runHeadlessTurn(brandCfg, sess.Brand, sess.Model, sess.Effort, sess.CWD, sess.SessionID, opts.Prompt, opts.Timeout, nextDepth, onStart)
+	model, effort := sess.Model, sess.Effort
+	if strings.TrimSpace(opts.Model) != "" {
+		model = opts.Model
+		effort = opts.Effort
+	} else if strings.TrimSpace(opts.Effort) != "" {
+		effort = opts.Effort
+	}
+
+	sessionID, text, usage, _, err := runHeadlessTurnCtx(ctx, brandCfg, sess.Brand, model, effort, sess.CWD, sess.SessionID, sess.TranscriptPath, opts.Prompt, opts.Timeout, nextDepth, onStart)
 	if err != nil {
 		_, _ = state.UpdateGeneration(sess.Name, gen, func(s *state.Session) {
 			s.WorkerPID = 0
@@ -112,6 +132,8 @@ func sendHeadless(brandCfg config.BrandConfig, sess *state.Session, opts SendOpt
 			s.SessionID = sessionID
 		}
 		s.Turns++
+		s.Model = model
+		s.Effort = effort
 		s.Status = "alive"
 		s.Activity = "idle"
 		s.WorkerPID = 0
@@ -136,7 +158,11 @@ func sendHeadless(brandCfg config.BrandConfig, sess *state.Session, opts SendOpt
 }
 
 func runHeadlessTurn(brandCfg config.BrandConfig, brand, model, effort, cwd, resumeID, prompt string, timeoutSec, nextDepth int, onStart func(pid int)) (sessionID string, text string, usage turnUsage, started bool, err error) {
-	ctx := context.Background()
+	return runHeadlessTurnCtx(context.Background(), brandCfg, brand, model, effort, cwd, resumeID, "", prompt, timeoutSec, nextDepth, onStart)
+}
+
+func runHeadlessTurnCtx(parent context.Context, brandCfg config.BrandConfig, brand, model, effort, cwd, resumeID, transcriptPath, prompt string, timeoutSec, nextDepth int, onStart func(pid int)) (sessionID string, text string, usage turnUsage, started bool, err error) {
+	ctx := parent
 	var cancel context.CancelFunc
 	if timeoutSec > 0 {
 		ctx, cancel = context.WithTimeout(ctx, time.Duration(timeoutSec)*time.Second)
@@ -145,20 +171,28 @@ func runHeadlessTurn(brandCfg config.BrandConfig, brand, model, effort, cwd, res
 	}
 	defer cancel()
 
-	// Forward SIGINT/SIGTERM to cancel the child process group cleanly instead of leaving orphan workers.
-	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-	go func() {
-		select {
-		case <-sigCh:
-			cancel()
-		case <-ctx.Done():
-		}
-	}()
-	defer func() {
-		signal.Stop(sigCh)
-		close(sigCh)
-	}()
+	// Forward SIGINT/SIGTERM only for the top-level (non-cancellable) context; per-worker
+	// contexts are cancelled by their owner so siblings are never affected.
+	if parent.Done() == nil {
+		sigCh := make(chan os.Signal, 1)
+		signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+		go func() {
+			select {
+			case <-sigCh:
+				cancel()
+			case <-ctx.Done():
+			}
+		}()
+		defer func() {
+			signal.Stop(sigCh)
+			close(sigCh)
+		}()
+	}
+
+	var piPrior turnUsage
+	if brand == "pi" && transcriptPath != "" {
+		_, piPrior, _ = parsePiTranscriptFile(transcriptPath)
+	}
 
 	bin := brandCfg.Command
 	var args []string
@@ -170,7 +204,11 @@ func runHeadlessTurn(brandCfg config.BrandConfig, brand, model, effort, cwd, res
 		if sid == "" {
 			sid = fmt.Sprintf("relay-%d", time.Now().UnixNano())
 		}
-		args = []string{"-p", "--session-id", sid, "--model", model}
+		if transcriptPath != "" {
+			args = []string{"-p", "--session", transcriptPath, "--model", model}
+		} else {
+			args = []string{"-p", "--session-id", sid, "--model", model}
+		}
 		if effort != "" {
 			args = append(args, "--thinking", effort)
 		}
@@ -278,6 +316,9 @@ func runHeadlessTurn(brandCfg config.BrandConfig, brand, model, effort, cwd, res
 	outStr := strings.TrimSpace(stdoutBuf.String())
 	errStr := strings.TrimSpace(stderrBuf.String())
 	if runErr != nil {
+		if perr := parent.Err(); perr != nil {
+			return "", "", turnUsage{}, true, perr
+		}
 		if ctx.Err() == context.DeadlineExceeded {
 			return "", "", turnUsage{}, true, fmt.Errorf("%s headless turn timed out after %ds: %w", brand, timeoutSec, context.DeadlineExceeded)
 		}
@@ -295,6 +336,18 @@ func runHeadlessTurn(brandCfg config.BrandConfig, brand, model, effort, cwd, res
 	switch brand {
 	case "pi":
 		text = outStr
+		if transcriptPath != "" {
+			if reply, total, ok := parsePiTranscriptFile(transcriptPath); ok || total != (turnUsage{}) {
+				usage = turnUsage{
+					InputTokens:  max(total.InputTokens-piPrior.InputTokens, 0),
+					OutputTokens: max(total.OutputTokens-piPrior.OutputTokens, 0),
+					CostUSD:      max(total.CostUSD-piPrior.CostUSD, 0),
+				}
+				if ok && reply != "" {
+					text = reply
+				}
+			}
+		}
 	case "codex":
 		sessionID, text, usage = parseCodexJSONLWithUsage(outStr)
 	case "claude":
