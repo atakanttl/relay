@@ -190,6 +190,8 @@ type RunState struct {
 	UpdatedAt           time.Time             `json:"updated_at"`
 	FinishedAt          *time.Time            `json:"finished_at,omitempty"`
 	ControlOffset       int64                 `json:"control_offset,omitempty"`
+	GlobalFixRound      int                   `json:"global_fix_round,omitempty"`
+	ReviewRouted        bool                  `json:"review_routed,omitempty"`
 }
 
 // TaskState tracks the runtime execution of one TaskSpec.

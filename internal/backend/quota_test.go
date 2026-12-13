@@ -129,3 +129,34 @@ func TestDetectQuotaScreenFallback(t *testing.T) {
 		t.Fatalf("err-only: %+v", got)
 	}
 }
+
+func TestDetectQuotaCodexResolvesBySessionID(t *testing.T) {
+	codexHome := t.TempDir()
+	t.Setenv("CODEX_HOME", codexHome)
+
+	now := time.Now().UTC()
+	dayDir := filepath.Join(codexHome, "sessions", now.Format("2006"), now.Format("01"), now.Format("02"))
+	if err := os.MkdirAll(dayDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sid := "019c9999-aaaa-bbbb-cccc-1234567890ab"
+	rollout := filepath.Join(dayDir, "rollout-2026-12-13T10-00-00-"+sid+".jsonl")
+	content := strings.Join([]string{
+		`{"type":"session_meta","payload":{"id":"` + sid + `","cwd":"/tmp/repo","timestamp":"` + now.Format(time.RFC3339) + `"}}`,
+		`{"type":"event_msg","payload":{"type":"token_count","rate_limits":{"primary":{"used_percent":96.5,"resets_at":1797163200}}}}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(rollout, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Headless codex session with SessionID set but TranscriptPath empty must resolve rollout & detect early warn.
+	got := DetectQuota(&state.Session{
+		Brand:     "codex",
+		Backend:   "headless",
+		SessionID: sid,
+		CreatedAt: now,
+	}, nil, "all good", now)
+	if !got.EarlyWarn || got.UsedPercent != 96.5 {
+		t.Fatalf("expected codex early warn via SessionID lookup, got %+v", got)
+	}
+}

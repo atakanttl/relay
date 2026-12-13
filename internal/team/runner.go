@@ -77,22 +77,21 @@ func (d *RunnerDeps) defaults() {
 // The event loop owns all mutable run and plan data. Backend turns and checks
 // receive snapshots, and only report results back through channels.
 type runner struct {
-	ctx         context.Context
-	cfg         *config.Config
-	deps        RunnerDeps
-	run         *RunState
-	spec        *Spec
-	plan        *Plan
-	active      map[string]context.CancelFunc
-	results     chan workerResult
-	workers     sync.WaitGroup
-	checkMu     sync.Mutex
-	pending     map[string]*workerNext
-	warnings    map[string]Hold
-	notes       string
-	globalRound int
-	mainStatus  string
-	leadBusy    bool
+	ctx        context.Context
+	cfg        *config.Config
+	deps       RunnerDeps
+	run        *RunState
+	spec       *Spec
+	plan       *Plan
+	active     map[string]context.CancelFunc
+	results    chan workerResult
+	workers    sync.WaitGroup
+	checkMu    sync.Mutex
+	pending    map[string]*workerNext
+	warnings   map[string]Hold
+	notes      string
+	mainStatus string
+	leadBusy   bool
 }
 
 type workerNext struct {
@@ -269,7 +268,7 @@ func (r *runner) resume() error {
 	run := r.run
 	phase := run.PrevPhase
 	if run.Phase == PhaseNeedsYou {
-		r.globalRound = 0
+		run.GlobalFixRound = 0
 	}
 	run.PrevPhase, run.NeedsYouReason = "", ""
 	for _, ts := range run.Tasks {
@@ -903,8 +902,20 @@ func (r *runner) contract() error {
 	return r.transition(PhaseBuilding)
 }
 
+func isReviewClean(reply string) bool {
+	s := strings.TrimSpace(reply)
+	if s == "" {
+		return true
+	}
+	upper := strings.ToUpper(s)
+	return upper == "NO FINDINGS" || upper == "NO FINDINGS." ||
+		strings.HasPrefix(upper, "NO FINDINGS\n") ||
+		strings.HasPrefix(upper, "NO FINDINGS.") ||
+		upper == "LGTM" || upper == "LGTM."
+}
+
 func (r *runner) review() error {
-	if r.run.ReviewerModel != nil {
+	if r.run.ReviewerModel != nil && !r.run.ReviewRouted {
 		diff, err := RunDiff(r.run, "contract")
 		if err != nil {
 			return err
@@ -914,7 +925,7 @@ func (r *runner) review() error {
 			return err
 		}
 		data, _ := json.Marshal(r.plan)
-		prompt := "Read-only final review. Do not change any files. Report findings with file paths and lines.\nSpec:\n" + r.spec.Content + "\nPlan:\n" + string(data) + "\nIntegrated diff:\n" + diff
+		prompt := "Read-only final review. Do not change any files. Report findings with file paths and lines, or reply 'NO FINDINGS' if there are no issues.\nSpec:\n" + r.spec.Content + "\nPlan:\n" + string(data) + "\nIntegrated diff:\n" + diff
 		reply, err := r.roleTurn(true, prompt)
 		if err != nil {
 			return err
@@ -934,6 +945,29 @@ func (r *runner) review() error {
 		}
 		if err := r.event("review", "reviewer", reply); err != nil {
 			return err
+		}
+		if !isReviewClean(reply) {
+			owners := AttributeFailure(reply, r.plan.Tasks, MatchGlob)
+			routed := false
+			for _, task := range r.plan.Tasks {
+				if !slices.Contains(owners, task.ID) {
+					continue
+				}
+				ts := r.run.Tasks[task.ID]
+				if ts == nil {
+					continue
+				}
+				if err := r.syncTask(ts); err != nil {
+					return err
+				}
+				ts.Status, ts.FinishedAt = TaskFixing, nil
+				r.next(ts.ID).prompt = BuildFixBrief(task, "final review", reply, 1)
+				routed = true
+			}
+			if routed {
+				r.run.ReviewRouted = true
+				return r.transition(PhaseBuilding)
+			}
 		}
 	}
 	return r.transition(PhaseDone)
@@ -1077,10 +1111,19 @@ func (r *runner) build() error {
 		if len(r.active) >= limit {
 			break
 		}
+		waitingDep := false
 		for _, dep := range task.DependsOn {
-			if run.Tasks[dep].Status != TaskMerged && run.Tasks[dep].FinishedAt == nil {
+			depTS := run.Tasks[dep]
+			if depTS.Status != TaskMerged && depTS.FinishedAt == nil {
+				if depTS.Wave <= run.CurrentWave && (depTS.Status == TaskQueued || depTS.Status == TaskRunning || depTS.Status == TaskFixing || depTS.Status == TaskChecking || r.active[dep] != nil) {
+					waitingDep = true
+					break
+				}
 				return fmt.Errorf("task %s is waiting on unmerged dependency %s", task.ID, dep)
 			}
+		}
+		if waitingDep {
+			continue
 		}
 		if err := r.dispatch(task, ts); err != nil {
 			return err
@@ -1443,7 +1486,7 @@ func (r *runner) integrate() error {
 	if status, err := race.GitStatus(run.Repo); err == nil && status != r.mainStatus {
 		run.MainRepoWarning = "Main checkout changed during the run. Inspect git status before finishing."
 	}
-	r.globalRound = 0
+	run.GlobalFixRound = 0
 	if run.CurrentWave >= run.TotalWaves {
 		return r.transition(PhaseReviewing)
 	}
@@ -1456,10 +1499,10 @@ func (r *runner) integrate() error {
 
 func (r *runner) routeFailure(cmd, failure string) error {
 	run := r.run
-	if r.globalRound >= run.Config.FixRounds {
+	if run.GlobalFixRound >= run.Config.FixRounds {
 		return fmt.Errorf("wave %d check failed: %s", run.CurrentWave, failure)
 	}
-	r.globalRound++
+	run.GlobalFixRound++
 	owners := AttributeFailure(failure, r.plan.Tasks, MatchGlob)
 	routed := false
 	for _, task := range r.plan.Tasks {
@@ -1471,11 +1514,14 @@ func (r *runner) routeFailure(cmd, failure string) error {
 			return err
 		}
 		ts.Status, ts.FinishedAt = TaskFixing, nil
-		r.next(ts.ID).prompt = BuildFixBrief(task, cmd, failure, r.globalRound)
+		r.next(ts.ID).prompt = BuildFixBrief(task, cmd, failure, run.GlobalFixRound)
 		routed = true
 	}
-	if !routed {
-		return r.leadCommit(fmt.Sprintf("Fix the integrated check %q (round %d).\n%s", cmd, r.globalRound, failure), "team: fix integration check")
+	if err := r.save(); err != nil {
+		return err
 	}
-	return r.save()
+	if !routed {
+		return r.leadCommit(fmt.Sprintf("Fix the integrated check %q (round %d).\n%s", cmd, run.GlobalFixRound, failure), "team: fix integration check")
+	}
+	return nil
 }

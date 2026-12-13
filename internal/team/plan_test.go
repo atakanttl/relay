@@ -3,6 +3,7 @@ package team
 import (
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -245,5 +246,36 @@ func TestBuildPlanningAndContractPrompts(t *testing.T) {
 	cp := BuildContractPrompt(validSamplePlan())
 	if !strings.Contains(cp, "internal/report/**") || !strings.Contains(cp, "internal/provider/*/stub.go") || !strings.Contains(cp, "go build ./...") {
 		t.Fatalf("unexpected contract prompt:\n%s", cp)
+	}
+}
+
+func TestBuildRepoOverviewIgnoresGitDirEnv(t *testing.T) {
+	repo := t.TempDir()
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", repo}, args...)...)
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@example.com",
+			"GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@example.com",
+			"GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_CONFIG_SYSTEM="+os.DevNull,
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	runGit("init", "-q", "-b", "main")
+	if err := os.WriteFile(filepath.Join(repo, "hello.go"), []byte("package main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "hello.go")
+	runGit("commit", "-q", "-m", "unique-commit-marker")
+
+	bogus := t.TempDir()
+	t.Setenv("GIT_DIR", filepath.Join(bogus, ".git"))
+	t.Setenv("GIT_WORK_TREE", bogus)
+
+	overview := BuildRepoOverview(repo)
+	if !strings.Contains(overview, "unique-commit-marker") || !strings.Contains(overview, "hello.go") {
+		t.Fatalf("BuildRepoOverview was affected by GIT_DIR/GIT_WORK_TREE:\n%s", overview)
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -372,6 +373,99 @@ func TestWaitForControlAck(t *testing.T) {
 	t.Run("empty command id", func(t *testing.T) {
 		if _, err := WaitForControlAck(context.Background(), "t4k2", "", 0); err == nil {
 			t.Fatal("empty command id should be rejected")
+		}
+	})
+}
+
+func TestDeliverControl(t *testing.T) {
+	testStateHome(t)
+
+	origEnsure := deliverEnsureRunner
+	t.Cleanup(func() { deliverEnsureRunner = origEnsure })
+
+	t.Run("ensures runner and waits for ack", func(t *testing.T) {
+		id := "t7d1"
+		if err := SaveRun(&RunState{ID: id, Phase: PhaseReview}); err != nil {
+			t.Fatal(err)
+		}
+		ensured := false
+		deliverEnsureRunner = func(runID string) error {
+			ensured = runID == id
+			return nil
+		}
+
+		// Simulate runner reading control.jsonl and writing an ack.
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			for range 40 {
+				cmds, _, err := ReadControlFrom(id, 0)
+				if err == nil && len(cmds) > 0 {
+					ok := true
+					_ = AppendEvent(id, Event{Kind: "control_ack", CmdID: cmds[0].ID, OK: &ok, Message: "approved"})
+					return
+				}
+				time.Sleep(15 * time.Millisecond)
+			}
+		}()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		ack, err := DeliverControl(ctx, id, ControlCmd{Action: CmdApprove})
+		<-done
+		if err != nil {
+			t.Fatalf("DeliverControl: %v", err)
+		}
+		if !ensured {
+			t.Fatal("expected deliverEnsureRunner to be called")
+		}
+		if ack.Message != "approved" {
+			t.Fatalf("ack = %+v", ack)
+		}
+	})
+
+	t.Run("surfaces rejected ack as error", func(t *testing.T) {
+		id := "t7d2"
+		if err := SaveRun(&RunState{ID: id, Phase: PhaseBuilding}); err != nil {
+			t.Fatal(err)
+		}
+		deliverEnsureRunner = func(string) error { return nil }
+		go func() {
+			for range 40 {
+				cmds, _, err := ReadControlFrom(id, 0)
+				if err == nil && len(cmds) > 0 {
+					ok := false
+					_ = AppendEvent(id, Event{Kind: "control_ack", CmdID: cmds[0].ID, OK: &ok, Message: "invalid phase"})
+					return
+				}
+				time.Sleep(15 * time.Millisecond)
+			}
+		}()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if _, err := DeliverControl(ctx, id, ControlCmd{Action: CmdApprove}); err == nil || !strings.Contains(err.Error(), "invalid phase") {
+			t.Fatalf("expected rejection error, got %v", err)
+		}
+	})
+
+	t.Run("stops dead runner cleanly without restarting", func(t *testing.T) {
+		id := "t7d3"
+		if err := SaveRun(&RunState{ID: id, Phase: PhasePaused}); err != nil {
+			t.Fatal(err)
+		}
+		deliverEnsureRunner = func(string) error {
+			return errors.New("should not restart runner on stop")
+		}
+		if _, err := DeliverControl(context.Background(), id, ControlCmd{Action: CmdStop}); err != nil {
+			t.Fatalf("DeliverControl(stop): %v", err)
+		}
+		got, err := LoadRun(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Phase != PhaseStopped {
+			t.Fatalf("phase = %q, want %q", got.Phase, PhaseStopped)
 		}
 	})
 }

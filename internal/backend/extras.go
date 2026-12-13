@@ -99,8 +99,46 @@ func reconcileStoreAt(st *state.Store, terminals []hcTerminal, hcOK bool, snapsh
 			if sess.Status == "" {
 				sess.Status = "alive"
 			}
+			if sess.WorkerPID > 0 && !pidAlive(sess.WorkerPID) {
+				sess.WorkerPID = 0
+				if sess.Activity == "busy" || sess.Activity == "starting" {
+					sess.Activity = "idle"
+				}
+				if sess.Turns == 0 && sess.SessionID == "" {
+					sess.Status = "exited"
+				}
+			}
 		}
 	}
+}
+
+func pidAlive(pid int) bool {
+	if pid <= 0 {
+		return false
+	}
+	err := syscall.Kill(pid, 0)
+	return err == nil || errors.Is(err, syscall.EPERM)
+}
+
+func isActiveTeamRun(teamRunID string) bool {
+	if teamRunID == "" || state.ValidateName(teamRunID) != nil {
+		return false
+	}
+	dir, err := state.Dir()
+	if err != nil {
+		return false
+	}
+	data, err := os.ReadFile(filepath.Join(dir, "teams", teamRunID, "run.json"))
+	if err != nil {
+		return false
+	}
+	var meta struct {
+		Phase string `json:"phase"`
+	}
+	if err := json.Unmarshal(data, &meta); err != nil {
+		return false
+	}
+	return meta.Phase != "" && meta.Phase != "done" && meta.Phase != "stopped"
 }
 
 func reconcileStore(st *state.Store, terminals []hcTerminal, hcOK bool) {
@@ -160,6 +198,10 @@ func PruneOlderThan(maxIdle time.Duration) ([]*KillResult, error) {
 		}
 		// Never prune a session that is starting, running a turn, or interactively attached.
 		if sess.Activity == "starting" || sess.Activity == "busy" || sess.Activity == "blocked" || sess.Activity == "attached" {
+			continue
+		}
+		// Never prune live sessions owned by an active relay team run.
+		if isActiveTeamRun(sess.TeamRunID) {
 			continue
 		}
 		if maxIdle > 0 {

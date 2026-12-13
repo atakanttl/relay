@@ -47,6 +47,14 @@ func spawnHeadless(ctx context.Context, brandCfg config.BrandConfig, opts SpawnO
 	}
 
 	sessionID, text, usage, started, err := runHeadlessTurnCtx(ctx, brandCfg, opts.Brand, opts.Model, opts.Effort, opts.CWD, "", transcriptPath, opts.Prompt, opts.Timeout, opts.nextDepth, onStart)
+	if opts.Brand == "codex" && started && transcriptPath == "" {
+		if sessionID != "" {
+			transcriptPath = findCodexTranscriptByID(sessionID, start)
+		}
+		if transcriptPath == "" {
+			transcriptPath, _ = findCodexTranscript(opts.CWD, start, opts.Name)
+		}
+	}
 	if err != nil {
 		if started {
 			// Clear busy worker state if the session still exists; preserve record/worktree for recovery.
@@ -54,6 +62,9 @@ func spawnHeadless(ctx context.Context, brandCfg config.BrandConfig, opts SpawnO
 				s.WorkerPID = 0
 				s.Activity = "idle"
 				s.Status = "exited"
+				if transcriptPath != "" && s.TranscriptPath == "" {
+					s.TranscriptPath = transcriptPath
+				}
 			})
 		}
 		return nil, started, err
@@ -64,6 +75,9 @@ func spawnHeadless(ctx context.Context, brandCfg config.BrandConfig, opts SpawnO
 			s.Activity = "idle"
 			s.Status = "exited"
 			s.LastOutput = text
+			if transcriptPath != "" && s.TranscriptPath == "" {
+				s.TranscriptPath = transcriptPath
+			}
 		})
 		return nil, started, fmt.Errorf("%s headless spawn did not return a resumable session ID", opts.Brand)
 	}
@@ -72,6 +86,9 @@ func spawnHeadless(ctx context.Context, brandCfg config.BrandConfig, opts SpawnO
 	updated, uerr := state.UpdateGeneration(opts.Name, gen, func(s *state.Session) {
 		s.Turns = 1
 		s.SessionID = sessionID
+		if transcriptPath != "" {
+			s.TranscriptPath = transcriptPath
+		}
 		s.WorkerPID = 0
 		s.Activity = "idle"
 		s.Status = "alive"
@@ -118,10 +135,26 @@ func sendHeadless(ctx context.Context, brandCfg config.BrandConfig, sess *state.
 	}
 
 	sessionID, text, usage, _, err := runHeadlessTurnCtx(ctx, brandCfg, sess.Brand, model, effort, sess.CWD, sess.SessionID, sess.TranscriptPath, opts.Prompt, opts.Timeout, nextDepth, onStart)
+	codexTP := sess.TranscriptPath
+	if sess.Brand == "codex" && codexTP == "" {
+		sid := sessionID
+		if sid == "" {
+			sid = sess.SessionID
+		}
+		if sid != "" {
+			codexTP = findCodexTranscriptByID(sid, sess.CreatedAt)
+		}
+		if codexTP == "" {
+			codexTP, _ = findCodexTranscript(sess.CWD, sess.CreatedAt, sess.Name)
+		}
+	}
 	if err != nil {
 		_, _ = state.UpdateGeneration(sess.Name, gen, func(s *state.Session) {
 			s.WorkerPID = 0
 			s.Activity = "idle"
+			if codexTP != "" && s.TranscriptPath == "" {
+				s.TranscriptPath = codexTP
+			}
 		})
 		return nil, err
 	}
@@ -130,6 +163,9 @@ func sendHeadless(ctx context.Context, brandCfg config.BrandConfig, sess *state.
 	updated, uerr := state.UpdateGeneration(sess.Name, gen, func(s *state.Session) {
 		if sessionID != "" {
 			s.SessionID = sessionID
+		}
+		if codexTP != "" && s.TranscriptPath == "" {
+			s.TranscriptPath = codexTP
 		}
 		s.Turns++
 		s.Model = model

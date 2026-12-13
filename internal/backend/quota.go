@@ -36,8 +36,12 @@ func DetectQuota(sess *state.Session, turnErr error, output string, now time.Tim
 	structuredOK := false
 	switch sess.Brand {
 	case "codex":
-		if sess.TranscriptPath != "" {
-			info, structuredOK = detectCodexQuota(sess.TranscriptPath, now)
+		path := sess.TranscriptPath
+		if path == "" && sess.SessionID != "" {
+			path = findCodexTranscriptByID(sess.SessionID, sess.CreatedAt)
+		}
+		if path != "" {
+			info, structuredOK = detectCodexQuota(path, now)
 		}
 	case "claude":
 		path := sess.TranscriptPath

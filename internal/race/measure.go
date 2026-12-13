@@ -33,8 +33,13 @@ type RepoInfo struct {
 // git runs a git command (repo-override env stripped, C locale so output is
 // parseable) and returns stdout. stderr is folded into the error.
 func git(dir string, args ...string) (string, error) {
+	return gitWithEnv(dir, nil, args...)
+}
+
+func gitWithEnv(dir string, extraEnv []string, args ...string) (string, error) {
 	cmd := backend.GitCmd(dir, args...)
 	cmd.Env = append(cmd.Env, "LC_ALL=C")
+	cmd.Env = append(cmd.Env, extraEnv...)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	if err := cmd.Run(); err != nil {
@@ -101,23 +106,51 @@ func checkBase(baseCommit string) error {
 	return nil
 }
 
-// intentToAdd makes untracked files visible to `git diff <base>`.
-func intentToAdd(worktree string) error {
-	_, err := git(worktree, "add", "-A", "--intent-to-add")
-	return err
-}
-
-// diffOut runs `git diff <flags> <base> --` after marking untracked files.
+// diffOut runs `git diff <flags> <base> --` including untracked files without
+// mutating the worktree's real git index (uses a temporary copy of GIT_INDEX_FILE).
 func diffOut(worktree, baseCommit string, flags ...string) (string, error) {
 	if err := checkBase(baseCommit); err != nil {
 		return "", err
 	}
-	if err := intentToAdd(worktree); err != nil {
+	idxOut, err := git(worktree, "rev-parse", "--git-path", "index")
+	if err != nil {
+		return "", err
+	}
+	realIdx := strings.TrimSpace(idxOut)
+	if !filepath.IsAbs(realIdx) {
+		realIdx = filepath.Join(worktree, realIdx)
+	}
+	tmp, err := os.CreateTemp("", "relay-index-*")
+	if err != nil {
+		return "", err
+	}
+	tmpPath := tmp.Name()
+	defer os.Remove(tmpPath)
+
+	data, readErr := os.ReadFile(realIdx)
+	if readErr == nil {
+		if _, werr := tmp.Write(data); werr != nil {
+			_ = tmp.Close()
+			return "", werr
+		}
+		if cerr := tmp.Close(); cerr != nil {
+			return "", cerr
+		}
+	} else if errors.Is(readErr, os.ErrNotExist) {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+	} else {
+		_ = tmp.Close()
+		return "", readErr
+	}
+
+	idxEnv := []string{"GIT_INDEX_FILE=" + tmpPath}
+	if _, err := gitWithEnv(worktree, idxEnv, "add", "-A", "--intent-to-add"); err != nil {
 		return "", err
 	}
 	args := append([]string{"diff", "--no-color", "--no-ext-diff"}, flags...)
 	args = append(args, baseCommit, "--")
-	return git(worktree, args...)
+	return gitWithEnv(worktree, idxEnv, args...)
 }
 
 var (

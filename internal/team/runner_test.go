@@ -653,3 +653,50 @@ func TestRunnerPlanRetry(t *testing.T) {
 		t.Fatal("expected plan retry")
 	}
 }
+
+func TestRunnerRoutesReviewerFindings(t *testing.T) {
+	f := teamRun(t, StartOpts{AutoApprove: true, Reviewer: []string{"claude"}})
+	reviewTurns := 0
+	workerFixTurns := 0
+	f.spawn = func(_ context.Context, o backend.SpawnOpts) (string, error) {
+		switch o.Name {
+		case f.run.ID + "-reviewer":
+			reviewTurns++
+			return "a.go:1: missing doc comment", nil
+		default:
+			if o.TeamRunID != f.run.ID {
+				t.Errorf("spawn %s missing TeamRunID=%q, got %q", o.Name, f.run.ID, o.TeamRunID)
+			}
+			return "built", put(o.CWD, "a.go", "worker v1\n")
+		}
+	}
+	f.send = func(_ context.Context, o backend.SendOpts) (string, error) {
+		if o.Name == f.run.ID+"-a" {
+			workerFixTurns++
+			if !strings.Contains(o.Prompt, "final review") || !strings.Contains(o.Prompt, "missing doc comment") {
+				t.Errorf("expected review fix brief, got: %s", o.Prompt)
+			}
+			run := f.load()
+			return "fixed", put(run.Tasks["a"].Worktree, "a.go", "// doc\nworker v2\n")
+		}
+		return "ok", nil
+	}
+	f.execute(PhaseDone)
+	if reviewTurns != 1 {
+		t.Fatalf("reviewTurns = %d, want 1", reviewTurns)
+	}
+	if workerFixTurns != 1 {
+		t.Fatalf("workerFixTurns = %d, want 1", workerFixTurns)
+	}
+	run := f.load()
+	if !run.ReviewRouted {
+		t.Fatal("expected ReviewRouted=true on RunState")
+	}
+	data, err := os.ReadFile(filepath.Join(run.IntegrationWorktree, "a.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), "worker v2") {
+		t.Fatalf("expected review fix merged into integration worktree, got %q", string(data))
+	}
+}
