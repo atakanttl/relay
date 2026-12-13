@@ -15,14 +15,25 @@ import (
 )
 
 type pickerItem struct {
-	Brand     string
-	Alias     string
-	Model     string
-	Spec      string
-	Effort    string
-	PlanKey   string
-	Held      bool
-	HoldUntil time.Time
+	Brand            string
+	Alias            string
+	ExtraAliases     []string
+	Model            string
+	Spec             string // base spec, e.g. "pi:hydrogen" or "pi:provider/model"
+	DefaultEffort    string
+	Effort           string
+	EffortOverride   bool
+	SupportedEfforts []string
+	PlanKey          string
+	Held             bool
+	HoldUntil        time.Time
+}
+
+func (it pickerItem) effectiveSpec() string {
+	if it.EffortOverride && it.Effort != "" {
+		return it.Spec + "@" + it.Effort
+	}
+	return it.Spec
 }
 
 type modelPicker struct {
@@ -57,38 +68,78 @@ func newModelPicker(cfg *config.Config, title string, multi bool, initial []stri
 				aliases = append(aliases, a)
 			}
 			sort.Strings(aliases)
+
+			// Deduplicate by concrete model ID per brand so aliased models never appear twice.
+			modelIdxByID := map[string]int{}
 			for _, a := range aliases {
 				modelID := b.Aliases[a]
-				planKey := cfg.PlanKey(brand, modelID)
-				held, until := isPlanHeld(holds, planKey, now)
-				p.items = append(p.items, pickerItem{
-					Brand:     brand,
-					Alias:     a,
-					Model:     modelID,
-					Spec:      brand + ":" + a,
-					Effort:    cfg.ResolveEffort(brand, modelID, ""),
-					PlanKey:   planKey,
-					Held:      held,
-					HoldUntil: until,
-				})
-			}
-			for _, modelID := range b.Models {
-				if b.Aliases[strings.ToLower(modelID)] == modelID {
+				if idx, exists := modelIdxByID[modelID]; exists {
+					p.items[idx].ExtraAliases = append(p.items[idx].ExtraAliases, a)
 					continue
 				}
 				planKey := cfg.PlanKey(brand, modelID)
 				held, until := isPlanHeld(holds, planKey, now)
+				defEff := cfg.ResolveEffort(brand, modelID, "")
+				modelIdxByID[modelID] = len(p.items)
 				p.items = append(p.items, pickerItem{
-					Brand:     brand,
-					Model:     modelID,
-					Spec:      brand + ":" + modelID,
-					Effort:    cfg.ResolveEffort(brand, modelID, ""),
-					PlanKey:   planKey,
-					Held:      held,
-					HoldUntil: until,
+					Brand:            brand,
+					Alias:            a,
+					Model:            modelID,
+					Spec:             brand + ":" + a,
+					DefaultEffort:    defEff,
+					Effort:           defEff,
+					SupportedEfforts: slices.Clone(cfg.SupportedEfforts(brand, modelID)),
+					PlanKey:          planKey,
+					Held:             held,
+					HoldUntil:        until,
+				})
+			}
+			for _, modelID := range b.Models {
+				if _, exists := modelIdxByID[modelID]; exists {
+					continue
+				}
+				planKey := cfg.PlanKey(brand, modelID)
+				held, until := isPlanHeld(holds, planKey, now)
+				defEff := cfg.ResolveEffort(brand, modelID, "")
+				modelIdxByID[modelID] = len(p.items)
+				p.items = append(p.items, pickerItem{
+					Brand:            brand,
+					Model:            modelID,
+					Spec:             brand + ":" + modelID,
+					DefaultEffort:    defEff,
+					Effort:           defEff,
+					SupportedEfforts: slices.Clone(cfg.SupportedEfforts(brand, modelID)),
+					PlanKey:          planKey,
+					Held:             held,
+					HoldUntil:        until,
 				})
 			}
 		}
+	}
+
+	applyInitialEffort := func(raw string) (matchedIdx int, effSpec string) {
+		base, eff, hasEff := strings.Cut(strings.TrimSpace(raw), "@")
+		base = strings.TrimSpace(base)
+		eff = strings.TrimSpace(eff)
+		matchedIdx = -1
+		for i := range p.items {
+			it := &p.items[i]
+			if it.Spec == base || it.Alias == base || it.Model == base ||
+				(it.Brand+":"+it.Model) == base || slices.Contains(it.ExtraAliases, base) {
+				matchedIdx = i
+				if hasEff && eff != "" {
+					for _, s := range it.SupportedEfforts {
+						if strings.EqualFold(s, eff) {
+							it.Effort = s
+							it.EffortOverride = true
+							break
+						}
+					}
+				}
+				return matchedIdx, it.effectiveSpec()
+			}
+		}
+		return -1, strings.TrimSpace(raw)
 	}
 
 	if multi {
@@ -101,18 +152,16 @@ func newModelPicker(cfg *config.Config, title string, multi bool, initial []stri
 				p.allSelected = true
 				continue
 			}
-			if !slices.Contains(p.selected, spec) {
-				p.selected = append(p.selected, spec)
+			_, resolved := applyInitialEffort(spec)
+			if !slices.Contains(p.selected, resolved) {
+				p.selected = append(p.selected, resolved)
 			}
 		}
 	} else if len(initial) > 0 {
 		target := strings.TrimSpace(initial[0])
 		if target != "" {
-			for i, it := range p.items {
-				if it.Spec == target || it.Alias == target || it.Model == target {
-					p.cursor = i
-					break
-				}
+			if idx, _ := applyInitialEffort(target); idx >= 0 {
+				p.cursor = idx
 			}
 		}
 	}
@@ -145,11 +194,20 @@ func (p modelPicker) filteredIndices() []int {
 	q := strings.ToLower(p.filter)
 	var idxs []int
 	for i, it := range p.items {
-		if strings.Contains(strings.ToLower(it.Brand), q) ||
+		matched := strings.Contains(strings.ToLower(it.Brand), q) ||
 			strings.Contains(strings.ToLower(it.Alias), q) ||
 			strings.Contains(strings.ToLower(it.Model), q) ||
 			strings.Contains(strings.ToLower(it.Spec), q) ||
-			strings.Contains(strings.ToLower(it.PlanKey), q) {
+			strings.Contains(strings.ToLower(it.PlanKey), q)
+		if !matched {
+			for _, extra := range it.ExtraAliases {
+				if strings.Contains(strings.ToLower(extra), q) {
+					matched = true
+					break
+				}
+			}
+		}
+		if matched {
 			idxs = append(idxs, i)
 		}
 	}
@@ -170,12 +228,65 @@ func (p *modelPicker) clampCursor() {
 	}
 }
 
-func (p *modelPicker) currentItem() (pickerItem, bool) {
+func (p *modelPicker) currentItemIndex() (int, bool) {
 	idxs := p.filteredIndices()
 	if len(idxs) == 0 || p.cursor < 0 || p.cursor >= len(idxs) {
+		return -1, false
+	}
+	return idxs[p.cursor], true
+}
+
+func (p *modelPicker) currentItem() (pickerItem, bool) {
+	idx, ok := p.currentItemIndex()
+	if !ok {
 		return pickerItem{}, false
 	}
-	return p.items[idxs[p.cursor]], true
+	return p.items[idx], true
+}
+
+func (p modelPicker) selectedIndexFor(it pickerItem) int {
+	effSpec := it.effectiveSpec()
+	for i, s := range p.selected {
+		if s == effSpec || s == it.Spec || strings.HasPrefix(s, it.Spec+"@") {
+			return i
+		}
+	}
+	return -1
+}
+
+func (p *modelPicker) cycleEffort(delta int) {
+	idx, ok := p.currentItemIndex()
+	if !ok {
+		return
+	}
+	it := &p.items[idx]
+	if len(it.SupportedEfforts) == 0 {
+		return
+	}
+	// Cycle order: [default (override=false), SupportedEfforts[0], ..., SupportedEfforts[n-1]].
+	n := len(it.SupportedEfforts) + 1
+	curPos := 0
+	if it.EffortOverride {
+		for i, lvl := range it.SupportedEfforts {
+			if strings.EqualFold(lvl, it.Effort) {
+				curPos = i + 1
+				break
+			}
+		}
+	}
+	nextPos := (curPos + delta + n) % n
+	if nextPos == 0 {
+		it.EffortOverride = false
+		it.Effort = it.DefaultEffort
+	} else {
+		it.EffortOverride = true
+		it.Effort = it.SupportedEfforts[nextPos-1]
+	}
+	if p.multi {
+		if selIdx := p.selectedIndexFor(*it); selIdx >= 0 {
+			p.selected[selIdx] = it.effectiveSpec()
+		}
+	}
 }
 
 func (p *modelPicker) reorderSelected(delta int) {
@@ -183,7 +294,7 @@ func (p *modelPicker) reorderSelected(delta int) {
 	if !ok {
 		return
 	}
-	idx := slices.Index(p.selected, it.Spec)
+	idx := p.selectedIndexFor(it)
 	if idx < 0 {
 		return
 	}
@@ -250,6 +361,14 @@ func (p *modelPicker) Update(msg tea.KeyMsg) (finished bool, canceled bool) {
 		}
 		return false, false
 
+	case tea.KeyLeft:
+		p.cycleEffort(-1)
+		return false, false
+
+	case tea.KeyRight, tea.KeyTab:
+		p.cycleEffort(1)
+		return false, false
+
 	case tea.KeyCtrlJ:
 		if p.multi {
 			p.reorderSelected(1)
@@ -279,7 +398,7 @@ func (p *modelPicker) Update(msg tea.KeyMsg) (finished bool, canceled bool) {
 				p.confirmHeld = &cp
 				return false, false
 			}
-			p.chosen = []string{it.Spec}
+			p.chosen = []string{it.effectiveSpec()}
 			p.done = true
 			return true, false
 		}
@@ -319,13 +438,16 @@ func (p *modelPicker) Update(msg tea.KeyMsg) (finished bool, canceled bool) {
 }
 
 func (p *modelPicker) acceptHeld(item pickerItem) (finished bool, canceled bool) {
+	spec := item.effectiveSpec()
 	if !p.multi {
-		p.chosen = []string{item.Spec}
+		p.chosen = []string{spec}
 		p.done = true
 		return true, false
 	}
-	if !slices.Contains(p.selected, item.Spec) {
-		p.selected = append(p.selected, item.Spec)
+	if selIdx := p.selectedIndexFor(item); selIdx >= 0 {
+		p.selected[selIdx] = spec
+	} else {
+		p.selected = append(p.selected, spec)
 	}
 	return false, false
 }
@@ -335,7 +457,7 @@ func (p *modelPicker) toggleCurrent() (finished bool, canceled bool) {
 	if !ok {
 		return false, false
 	}
-	if idx := slices.Index(p.selected, it.Spec); idx >= 0 {
+	if idx := p.selectedIndexFor(it); idx >= 0 {
 		p.selected = slices.Delete(p.selected, idx, idx+1)
 		return false, false
 	}
@@ -344,7 +466,7 @@ func (p *modelPicker) toggleCurrent() (finished bool, canceled bool) {
 		p.confirmHeld = &cp
 		return false, false
 	}
-	p.selected = append(p.selected, it.Spec)
+	p.selected = append(p.selected, it.effectiveSpec())
 	return false, false
 }
 
@@ -441,7 +563,7 @@ func (p modelPicker) View(width, height int, st themeStyles) string {
 			checkW := 0
 			if p.multi {
 				checkW = 4
-				if selIdx := slices.Index(p.selected, it.Spec); selIdx >= 0 {
+				if selIdx := p.selectedIndexFor(it); selIdx >= 0 {
 					check = st.selectedRow.Render(fmt.Sprintf("[%d] ", selIdx+1))
 				} else {
 					check = st.muted.Render("[ ] ")
@@ -474,7 +596,11 @@ func (p modelPicker) View(width, height int, st themeStyles) string {
 
 			effStr := strings.Repeat(" ", effW)
 			if it.Effort != "" {
-				effStr = fmt.Sprintf("%-*s", effW, truncateText("["+it.Effort+"]", effW))
+				tag := "[" + it.Effort + "]"
+				if it.EffortOverride {
+					tag = "[@" + it.Effort + "]"
+				}
+				effStr = fmt.Sprintf("%-*s", effW, truncateText(tag, effW))
 			}
 
 			planStr := fmt.Sprintf("%-*s", planW, truncateText(it.PlanKey, planW))
@@ -487,7 +613,9 @@ func (p modelPicker) View(width, height int, st themeStyles) string {
 				aStyled := lipgloss.NewStyle().Foreground(st.theme.Sky).Render(aliasStr)
 				mStyled := lipgloss.NewStyle().Foreground(st.theme.Text).Render(modelStr)
 				eStyled := st.muted.Render(effStr)
-				if it.Effort != "" {
+				if it.EffortOverride {
+					eStyled = st.accent.Render(effStr)
+				} else if it.Effort != "" {
 					eStyled = st.warn.Render(effStr)
 				}
 				pStyled := st.dim.Render(planStr)
@@ -509,7 +637,7 @@ func (p modelPicker) View(width, height int, st themeStyles) string {
 
 	b.WriteString("\n")
 	var hints []string
-	hints = append(hints, st.renderKeyHint("↑↓", "move"))
+	hints = append(hints, st.renderKeyHint("↑↓", "move"), st.renderKeyHint("←→/tab", "effort"))
 	if p.multi {
 		hints = append(hints, st.renderKeyHint("space", "toggle"))
 		if p.allowAll {

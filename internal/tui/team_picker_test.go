@@ -202,3 +202,74 @@ func TestModelPickerMultiSelectAllAndReorder(t *testing.T) {
 		t.Fatalf("unexpected multi-select view:\n%s", view)
 	}
 }
+
+func TestModelPickerDeduplicatesModels(t *testing.T) {
+	cfg := config.DefaultConfig()
+	p := newModelPicker(cfg, "pick lead", false, nil, nil, time.Now())
+
+	seen := map[string]bool{}
+	piHydrogenCount := 0
+	for _, it := range p.items {
+		key := it.Brand + "\x00" + it.Model
+		if seen[key] {
+			t.Fatalf("duplicate model in picker: %s %s (alias=%q)", it.Brand, it.Model, it.Alias)
+		}
+		seen[key] = true
+		if it.Brand == "pi" && it.Model == "google-ai-ultra/gemini-4-hydrogen" {
+			piHydrogenCount++
+		}
+	}
+	if piHydrogenCount != 1 {
+		t.Fatalf("expected exactly 1 pi hydrogen entry, got %d", piHydrogenCount)
+	}
+
+	// Secondary alias ("flash" -> deepseek-v4.1-flash) should still match filter.
+	p.filter = "flash"
+	if len(p.filteredIndices()) == 0 {
+		t.Fatal("expected secondary alias 'flash' to match filter")
+	}
+}
+
+func TestModelPickerEffortCycle(t *testing.T) {
+	cfg := config.DefaultConfig()
+	b := cfg.Brands["pi"]
+	b.ModelLevels["google-ai-ultra/gemini-4-hydrogen"] = []string{"low", "medium", "high", "xhigh"}
+	cfg.Brands["pi"] = b
+
+	// Single-select: filter to pi:hydrogen, cycle effort with Right, confirm -> pi:hydrogen@low
+	p := newModelPicker(cfg, "pick lead", false, nil, nil, time.Now())
+	p.filter = "pi:hydrogen"
+	p.clampCursor()
+
+	p.Update(tea.KeyMsg{Type: tea.KeyRight})
+	p.Update(tea.KeyMsg{Type: tea.KeyRight})
+	p.Update(tea.KeyMsg{Type: tea.KeyRight}) // low -> medium -> high
+	finished, canceled := p.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if !finished || canceled {
+		t.Fatalf("expected finished=true, canceled=false; got (%v, %v)", finished, canceled)
+	}
+	if got := p.Chosen(); !slices.Equal(got, []string{"pi:hydrogen@high"}) {
+		t.Fatalf("Chosen() = %v, want [pi:hydrogen@high]", got)
+	}
+
+	// Multi-select: pre-loads @high, cycling updates selected in place.
+	mp := newModelPicker(cfg, "pick workers", true, []string{"pi:hydrogen@high"}, nil, time.Now())
+	if !slices.Equal(mp.selected, []string{"pi:hydrogen@high"}) {
+		t.Fatalf("initial selected = %v, want [pi:hydrogen@high]", mp.selected)
+	}
+	mp.filter = "pi:hydrogen"
+	mp.clampCursor()
+	mp.Update(tea.KeyMsg{Type: tea.KeyTab}) // high -> xhigh
+	if !slices.Equal(mp.selected, []string{"pi:hydrogen@xhigh"}) {
+		t.Fatalf("selected after tab = %v, want [pi:hydrogen@xhigh]", mp.selected)
+	}
+	mp.Update(tea.KeyMsg{Type: tea.KeyLeft}) // xhigh -> high
+	if !slices.Equal(mp.selected, []string{"pi:hydrogen@high"}) {
+		t.Fatalf("selected after left = %v, want [pi:hydrogen@high]", mp.selected)
+	}
+	mp.Update(tea.KeyMsg{Type: tea.KeyRight}) // high -> xhigh
+	mp.Update(tea.KeyMsg{Type: tea.KeyRight}) // xhigh -> back to default (no @override)
+	if !slices.Equal(mp.selected, []string{"pi:hydrogen"}) {
+		t.Fatalf("selected after cycling back to default = %v, want [pi:hydrogen]", mp.selected)
+	}
+}
