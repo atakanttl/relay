@@ -57,7 +57,19 @@ relay spawn codex --bg --worktree --name b "Write tests for X"
 relay wait --all
 ```
 
+Race the same task across agents (each in its own worktree from the same base commit), then compare and pick:
+```sh
+relay race --agents claude:sonnet,codex:astra,pi:hydrogen --check "go test ./..." "Fix the flaky TestCacheExpiry"
+relay race ls                                        # past races: winner, entries
+relay race show r7f3 [entry]                         # scoreboard (check, time, tokens, diff) or one entry's detail
+relay race diff r7f3 codex:astra                     # full diff vs base commit
+relay race pick r7f3 codex:astra [--merge]           # keep winner's branch (optionally merge), discard the rest
+relay race clean r7f3                                # kill all entries, remove race worktrees
+```
+
 Worktrees are created beside the repo as `<repo>-relay-<name>` on branch `relay/<name>` (requires at least one git commit). Clean worktrees are removed on `relay kill` / `relay prune`; dirty or committed ones are kept and printed.
+
+`relay race` runs up to 6 `brand[:model]` entries concurrently and ranks them by check result, then diff size, then time. Checks run one at a time in each worktree. Sessions stay alive after the race so you can `relay send` follow-ups before `race pick`, which discards the losers; `--merge` (clean checkout of the original branch required) runs `git merge --no-ff`, otherwise the winner's `relay/<race>-<entry>` branch is kept.
 
 ## Permissions & Safety
 
@@ -69,6 +81,7 @@ Worktrees are created beside the repo as `<repo>-relay-<name>` on branch `relay/
 
 - Config: `~/.config/relay/config.json` (respects `XDG_CONFIG_HOME`)
 - State & locks: `~/.local/state/relay/sessions.json` (respects `XDG_STATE_HOME`, `0700`/`0600`)
+- Race records: `~/.local/state/relay/races/` (scoreboards, check logs; never pruned automatically)
 - Private Pi transcripts: `~/.local/state/relay/transcripts/` (cleaned up on `kill`/`prune`)
 
 ## License
