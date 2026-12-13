@@ -163,7 +163,7 @@ func captureHCReply(sess *state.Session) (string, error) {
 	return reply, nil
 }
 
-func spawnHC(brandCfg config.BrandConfig, opts SpawnOpts) (res *TurnResult, launched bool, err error) {
+func spawnHC(ctx context.Context, brandCfg config.BrandConfig, opts SpawnOpts) (res *TurnResult, launched bool, err error) {
 	start := time.Now()
 	preTrustPath(opts.CWD)
 
@@ -180,6 +180,9 @@ func spawnHC(brandCfg config.BrandConfig, opts SpawnOpts) (res *TurnResult, laun
 	}
 
 	parentID := os.Getenv("HC_TERMINAL_ID")
+	if opts.NoParent {
+		parentID = ""
+	}
 	cmdArgv := buildHCCommand(brandCfg, opts, transcriptPath, claudeSessionID)
 	hcArgs := []string{
 		"run", "--bg", "--json",
@@ -190,9 +193,9 @@ func spawnHC(brandCfg config.BrandConfig, opts SpawnOpts) (res *TurnResult, laun
 	}
 	hcArgs = append(hcArgs, cmdArgv...)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	runCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "hc", hcArgs...)
+	cmd := exec.CommandContext(runCtx, "hc", hcArgs...)
 	cmd.Env = cleanGitEnv(os.Environ())
 	var stdoutBuf, stderrBuf bytes.Buffer
 	cmd.Stdout = &stdoutBuf
@@ -245,7 +248,7 @@ func spawnHC(brandCfg config.BrandConfig, opts SpawnOpts) (res *TurnResult, laun
 
 	// Deliver initial prompt (only increment Turns once accepted by hc send).
 	if opts.BG {
-		sendRes, sendErr := hcSendText(termID, opts.Prompt, false, 0)
+		sendRes, sendErr := hcSendText(ctx, termID, opts.Prompt, false, 0)
 		if sendErr != nil {
 			return &TurnResult{Session: sess, Running: true}, true, sendErr
 		}
@@ -267,7 +270,7 @@ func spawnHC(brandCfg config.BrandConfig, opts SpawnOpts) (res *TurnResult, laun
 		s.TurnStartedAt = start
 	})
 
-	sendRes, sendErr := hcSendText(termID, opts.Prompt, true, opts.Timeout)
+	sendRes, sendErr := hcSendText(ctx, termID, opts.Prompt, true, opts.Timeout)
 	if sendErr != nil {
 		delivered := errors.Is(sendErr, ErrStillRunning)
 		_, _ = state.UpdateGeneration(opts.Name, opts.generation, func(s *state.Session) {
@@ -310,12 +313,12 @@ func spawnHC(brandCfg config.BrandConfig, opts SpawnOpts) (res *TurnResult, laun
 	}, true, nil
 }
 
-func sendHC(sess *state.Session, opts SendOpts) (*TurnResult, error) {
+func sendHC(ctx context.Context, sess *state.Session, opts SendOpts) (*TurnResult, error) {
 	start := time.Now()
 	gen := sess.Generation
 
 	if opts.BG {
-		sendRes, err := hcSendText(sess.TerminalID, opts.Prompt, false, 0)
+		sendRes, err := hcSendText(ctx, sess.TerminalID, opts.Prompt, false, 0)
 		if err != nil {
 			return nil, err
 		}
@@ -341,7 +344,7 @@ func sendHC(sess *state.Session, opts SendOpts) (*TurnResult, error) {
 		return nil, err
 	}
 
-	sendRes, err := hcSendText(sess.TerminalID, opts.Prompt, true, opts.Timeout)
+	sendRes, err := hcSendText(ctx, sess.TerminalID, opts.Prompt, true, opts.Timeout)
 	if err != nil {
 		delivered := errors.Is(err, ErrStillRunning)
 		_, _ = state.UpdateGeneration(sess.Name, gen, func(s *state.Session) {
@@ -456,7 +459,7 @@ type hcSendResult struct {
 	DoneTurn *int // completed turns after waiting (only with wait)
 }
 
-func hcSendText(termID, text string, wait bool, timeout int) (*hcSendResult, error) {
+func hcSendText(parent context.Context, termID, text string, wait bool, timeout int) (*hcSendResult, error) {
 	args := []string{"send", "--json"}
 	if wait {
 		args = append(args, "--wait")
@@ -469,17 +472,23 @@ func hcSendText(termID, text string, wait bool, timeout int) (*hcSendResult, err
 	var ctx context.Context
 	var cancel context.CancelFunc
 	if wait && timeout > 0 {
-		ctx, cancel = context.WithTimeout(context.Background(), time.Duration(timeout+15)*time.Second)
+		ctx, cancel = context.WithTimeout(parent, time.Duration(timeout+15)*time.Second)
 	} else {
-		ctx, cancel = context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel = context.WithTimeout(parent, 30*time.Second)
 	}
 	defer cancel()
 
 	cmd := exec.CommandContext(ctx, "hc", args...)
+	cmd.WaitDelay = 2 * time.Second
 	var stdoutBuf, stderrBuf bytes.Buffer
 	cmd.Stdout = &stdoutBuf
 	cmd.Stderr = &stderrBuf
 	if err := cmd.Run(); err != nil {
+		if perr := parent.Err(); perr != nil {
+			// Cancelled by the caller: best-effort interrupt so the terminal stops its turn cleanly.
+			interruptHC(termID)
+			return nil, perr
+		}
 		detail := strings.TrimSpace(stderrBuf.String())
 		if detail == "" {
 			detail = strings.TrimSpace(stdoutBuf.String())
@@ -500,6 +509,18 @@ func hcSendText(termID, text string, wait bool, timeout int) (*hcSendResult, err
 		}
 	}
 	return res, nil
+}
+
+// interruptHC best-effort stops the current turn of a terminal (escape, then ctrl+c).
+func interruptHC(termID string) {
+	if termID == "" {
+		return
+	}
+	for _, key := range []string{"escape", "ctrl+c"} {
+		kctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = exec.CommandContext(kctx, "hc", "keys", termID, key).Run()
+		cancel()
+	}
 }
 
 func waitHCAllowIdle(termID string, timeout int) error {

@@ -36,7 +36,7 @@ relay
 ## Usage
 
 ```sh
-relay                                                # TUI: models, per-model efforts, aliases, sessions
+relay                                                # TUI: models, per-model efforts, aliases, sessions, teams
 relay sync                                           # pull model/effort lists from installed CLIs
 relay models [--all]                                 # show defaults, aliases, efforts
 relay effort codex <model> high                      # set per-model effort
@@ -71,6 +71,33 @@ Worktrees are created beside the repo as `<repo>-relay-<name>` on branch `relay/
 
 `relay race` runs up to 6 `brand[:model]` entries concurrently and ranks them by check result, then diff size, then time. Checks run one at a time in each worktree. Sessions stay alive after the race so you can `relay send` follow-ups before `race pick`, which discards the losers; `--merge` (clean checkout of the original branch required) runs `git merge --no-ff`, otherwise the winner's `relay/<race>-<entry>` branch is kept.
 
+Build a whole project or feature with a team of agents — a lead plans the work, workers build it in parallel, relay merges and tests the result. Starting a run (inline prompts work fine; no `DESIGN.md` required):
+```sh
+relay team "Add OAuth2 device flow, token refresh, and status command"   # inline prompt
+relay team DESIGN.md                                                     # from a spec file
+relay team -f DESIGN.md "Focus on providers and CLI"                     # spec file + extra instructions
+relay team - < brief.txt                                                 # read the prompt from stdin
+relay team DESIGN.md --lead opus --workers all                           # every model in your roster
+relay team DESIGN.md -t small                                            # saved preset (small, full, ...)
+relay team DESIGN.md --bg                                                # start and return immediately
+relay team DESIGN.md --review-contract                                   # checkpoint after the lead writes the contract
+```
+
+Managing runs (`[id]` defaults to the latest run in the current repo):
+```sh
+relay team ls                             # runs: id, repo, phase, progress, waiting?
+relay team status [id]                    # phase, task table, holds, last events
+relay team attach [id]                    # follow live events (ctrl+c detaches; run continues)
+relay team approve [id]                   # pass the plan (or contract) checkpoint
+relay team swap [id] <task|lead> <model>  # switch models mid-run
+relay team workers [id] <list>            # change the pool for unstarted tasks and fallbacks
+relay team pause|resume|stop [id]         # pause, resume, or stop the run
+relay team finish [id] [--merge]          # merge the integration branch into the base branch, clean up
+relay team clean [id]                     # stop everything, remove worktrees and branches
+```
+
+The lead turns your prompt or spec into a plan of tasks with **disjoint file ownership** and writes an optional frozen **contract** (shared types, stubs) in an integration worktree. Workers build their tasks in parallel worktrees, spread across your subscriptions, and plain Go does the rest: wave merges, checks, failure attribution back to the owning worker, and switching models when a quota runs out. Watch and steer runs in the TUI's third tab (**Teams**): launch runs, review plans, swap models, and edit presets and your roster.
+
 ## Permissions & Safety
 
 - Subagents start with edit/tool approvals configured per CLI: `claude --permission-mode acceptEdits`, `codex --approve-for-me`, `agy --mode accept-edits`, and `opencode --auto` (which approves non-denied permissions broadly; set `RELAY_OPENCODE_AUTO=0` to disable `--auto`). Only run `relay` on repositories you trust.
@@ -82,6 +109,7 @@ Worktrees are created beside the repo as `<repo>-relay-<name>` on branch `relay/
 - Config: `~/.config/relay/config.json` (respects `XDG_CONFIG_HOME`)
 - State & locks: `~/.local/state/relay/sessions.json` (respects `XDG_STATE_HOME`, `0700`/`0600`)
 - Race records: `~/.local/state/relay/races/` (scoreboards, check logs; never pruned automatically)
+- Team runs: `~/.local/state/relay/teams/` (specs, plans, event logs; never pruned automatically)
 - Private Pi transcripts: `~/.local/state/relay/transcripts/` (cleaned up on `kill`/`prune`)
 
 ## License
