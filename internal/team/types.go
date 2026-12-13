@@ -142,6 +142,7 @@ type Hold struct {
 // RunConfig stores the run's effective options and pools.
 type RunConfig struct {
 	Preset           string   `json:"preset,omitempty"`
+	LeadSelf         bool     `json:"lead_self,omitempty"`
 	LeadPool         []string `json:"lead_pool"`
 	WorkerPool       []string `json:"worker_pool"`
 	LargePool        []string `json:"large_pool,omitempty"`

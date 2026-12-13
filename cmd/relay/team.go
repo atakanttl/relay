@@ -23,7 +23,7 @@ import (
 )
 
 const teamHelpShort = `Team (lead plans, workers build in parallel worktrees, relay integrates):
-  relay team "<prompt>" | <spec.md> | -   Start a run (no spec file required; see relay team help)
+  relay team "<prompt>" | <spec.md> | -   Start a run (or --plan plan.json --lead self; see relay team help)
   relay team ls|status|attach [id]        List runs / show one / follow live events (Ctrl+C detaches)
   relay team approve|pause|resume|stop [id]  Control a run; also send-lead, assign, swap, workers
   relay team diff|finish|clean [id]       Inspect, merge (finish --merge) or discard a run
@@ -33,6 +33,7 @@ const teamHelp = `Team (a lead plans, workers build in parallel worktrees, relay
   relay team "<prompt>"                   Start a run from an inline prompt (no spec file needed)
   relay team <file.md>                    Start from a spec file; -f <file> "<notes>" adds extra notes
   relay team - < brief.txt                Start from stdin
+  relay team start --plan plan.json --lead self --workers all --yes   Caller-as-lead (no Lead spawned)
   relay team ls [--json]                  List runs
   relay team status|attach [id]           Show a run / follow its live events (Ctrl+C detaches)
   relay team approve [id]                 Pass the plan (or contract-review) checkpoint
@@ -47,8 +48,9 @@ const teamHelp = `Team (a lead plans, workers build in parallel worktrees, relay
 
 Team start flags:
   -f, --file <path>        Spec/context file (combinable with a prompt or stdin)
+  -p, --plan <path>        Pre-written plan.json (skips planning; spec becomes optional)
   -t, --preset <name>      Saved team preset
-      --lead <list>        Lead model(s), comma list = fallback order
+      --lead <list>        Lead model(s), comma list = fallback order, or 'self' (caller acts as lead)
       --workers <list>     Worker pool: models, 'all', '-<brand|model>' exclusions
       --large <list>       Pool for tasks marked size: large
       --reviewer <list>    Optional final reviewer
@@ -156,9 +158,11 @@ func parseTeamStart(args []string, stdin io.Reader, stdinIsTTY func() bool) (*te
 	var lead, workers, large, reviewer string
 	fs.StringVar(&o.SpecFile, "file", "", "Spec/context file")
 	fs.StringVar(&o.SpecFile, "f", "", "Alias for --file")
+	fs.StringVar(&o.PlanFile, "plan", "", "Pre-written plan.json (skips planning)")
+	fs.StringVar(&o.PlanFile, "p", "", "Alias for --plan")
 	fs.StringVar(&o.Preset, "preset", "", "Saved team preset")
 	fs.StringVar(&o.Preset, "t", "", "Alias for --preset")
-	fs.StringVar(&lead, "lead", "", "Lead model list")
+	fs.StringVar(&lead, "lead", "", "Lead model list or 'self'")
 	fs.StringVar(&workers, "workers", "", "Worker pool")
 	fs.StringVar(&large, "large", "", "Pool for large tasks")
 	fs.StringVar(&reviewer, "reviewer", "", "Final reviewer")
@@ -194,7 +198,7 @@ func parseTeamStart(args []string, stdin io.Reader, stdinIsTTY func() bool) (*te
 		}
 	case len(rest) > 0:
 		o.Prompt = strings.Join(rest, " ")
-	case o.SpecFile == "" && !stdinIsTTY():
+	case o.SpecFile == "" && o.PlanFile == "" && !stdinIsTTY():
 		readStdin = true
 	}
 	if readStdin {
@@ -204,8 +208,8 @@ func parseTeamStart(args []string, stdin io.Reader, stdinIsTTY func() bool) (*te
 		}
 		o.StdinData = string(data)
 	}
-	if o.SpecFile == "" && strings.TrimSpace(o.Prompt) == "" && strings.TrimSpace(o.StdinData) == "" {
-		return nil, errors.New(`usage: relay team "<prompt>" | <spec-file> | - [flags]   (see relay team help)`)
+	if o.PlanFile == "" && o.SpecFile == "" && strings.TrimSpace(o.Prompt) == "" && strings.TrimSpace(o.StdinData) == "" {
+		return nil, errors.New(`usage: relay team "<prompt>" | <spec-file> | - | --plan <plan.json> [flags]   (see relay team help)`)
 	}
 	return out, nil
 }
@@ -278,7 +282,11 @@ func printTeamSummary(cfg *config.Config, opts team.StartOpts, run *team.RunStat
 			fmt.Println(backend.SanitizeDisplayText(fmt.Sprintf("  %-8s %-18s → %s%s   plan: %s", label, m.Spec, m.Model, effort, m.PlanKey)))
 		}
 	}
-	row("lead", lead)
+	if run.Config.LeadSelf {
+		fmt.Println(backend.SanitizeDisplayText(fmt.Sprintf("  %-8s %-18s (calling agent; requests/escalations pause in needs-you)", "lead", "self")))
+	} else {
+		row("lead", lead)
+	}
 	row("workers", workers)
 	if !slices.EqualFunc(large, workers, func(a, b team.ModelRef) bool { return a.Spec == b.Spec }) {
 		row("large", large)

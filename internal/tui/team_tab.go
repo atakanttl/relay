@@ -73,7 +73,6 @@ type teamTab struct {
 	pickerAction string // "swap-task", "swap-lead", "swap-reviewer", "workers"
 	pickerTarget string
 	presets      *presetsEditor
-	wizard       *teamWizard
 	planView     *teamPlanView
 	diff         *diffModal
 
@@ -88,7 +87,6 @@ type teamTab struct {
 	loadSpecFn    func(string) (string, error)
 	loadEventsFn  func(string) ([]team.Event, error)
 	sendControlFn func(string, team.ControlCmd) (string, error)
-	launchRunFn   func(*config.Config, team.StartOpts) (*team.RunState, error)
 	finishRunFn   func(*team.RunState, bool) error
 	cleanRunFn    func(*team.RunState) []string
 	runDiffFn     func(*team.RunState, string) (string, error)
@@ -128,20 +126,6 @@ func (t *teamTab) sendControl(id string, cmd team.ControlCmd) (string, error) {
 		return t.sendControlFn(id, cmd)
 	}
 	return defaultSendTeamControl(id, cmd)
-}
-
-func (t *teamTab) launchRun(cfg *config.Config, opts team.StartOpts) (*team.RunState, error) {
-	if t.launchRunFn != nil {
-		return t.launchRunFn(cfg, opts)
-	}
-	run, _, err := team.InitRun(cfg, opts)
-	if err != nil {
-		return nil, err
-	}
-	if err := team.LaunchRunnerProcess(run.ID); err != nil {
-		return run, err
-	}
-	return run, nil
 }
 
 func (t *teamTab) finishRun(run *team.RunState, merge bool) error {
@@ -293,7 +277,6 @@ func (t teamTab) needsAttention() bool {
 func (t teamTab) capturesGlobalKeys() bool {
 	return t.picker != nil ||
 		t.presets != nil ||
-		t.wizard != nil ||
 		t.planView != nil ||
 		t.diff != nil ||
 		t.promptMode != teamPromptNone
@@ -461,27 +444,7 @@ func (t *teamTab) Update(msg tea.KeyMsg, cfg *config.Config) (statusMsg string, 
 		return msgStr, errFlag, uCfg, nil
 	}
 
-	// 3. New-run wizard overlay
-	if t.wizard != nil {
-		done, canceled, opts, wCmd := t.wizard.Update(msg)
-		if !done {
-			return "", false, nil, wCmd
-		}
-		t.wizard = nil
-		if canceled || opts == nil {
-			return "canceled", false, nil, nil
-		}
-		run, err := t.launchRun(cfg, *opts)
-		if err != nil {
-			return "Start team run: " + err.Error(), true, nil, t.loadRunsCmd()
-		}
-		if run != nil {
-			t.selectedRunID = run.ID
-		}
-		return fmt.Sprintf("started team run %s", run.ID), false, nil, t.loadRunsCmd()
-	}
-
-	// 4. Plan / Contract review overlay
+	// 3. Plan / Contract review overlay
 	if t.planView != nil {
 		closed, msgStr, errFlag, pCmd := t.planView.Update(msg)
 		if closed {
@@ -559,14 +522,6 @@ func (t *teamTab) Update(msg tea.KeyMsg, cfg *config.Config) (statusMsg string, 
 				t.taskIdx++
 			}
 		}
-		return "", false, nil, nil
-	case "n":
-		var holds map[string]team.Hold
-		if r != nil {
-			holds = r.Holds
-		}
-		wiz := newTeamWizard(cfg, t.cwd(), holds)
-		t.wizard = &wiz
 		return "", false, nil, nil
 	case "P":
 		var holds map[string]team.Hold
@@ -824,9 +779,6 @@ func (t teamTab) View(totalW, innerH int, st themeStyles) string {
 	if t.presets != nil {
 		return t.presets.View(totalW, overlayH, st)
 	}
-	if t.wizard != nil {
-		return t.wizard.View(totalW, overlayH, st)
-	}
 	if t.planView != nil {
 		return t.planView.View(totalW, overlayH, st)
 	}
@@ -839,7 +791,7 @@ func (t teamTab) View(totalW, innerH int, st themeStyles) string {
 		empty.WriteString(st.section.Render("TEAM RUNS") + "\n")
 		empty.WriteString(st.muted.Render(strings.Repeat("─", totalW-6)) + "\n\n")
 		empty.WriteString(st.dim.Render("  No team runs yet.") + "\n\n")
-		empty.WriteString("  " + st.muted.Render("Press ") + st.accent.Render("n") + st.muted.Render(" to start a new team run, or ") + st.accent.Render("P") + st.muted.Render(" to configure presets."))
+		empty.WriteString("  " + st.muted.Render("Start a team from your agent or CLI (") + st.accent.Render("relay team ...") + st.muted.Render("), or press ") + st.accent.Render("P") + st.muted.Render(" to configure presets."))
 		return st.focusedBox.Width(totalW - 2).Height(innerH).MaxHeight(innerH + 2).Render(empty.String())
 	}
 
@@ -1130,7 +1082,6 @@ func (t teamTab) viewDiffOverlay(totalW, height int, st themeStyles) string {
 
 func (t teamTab) footerHints(st themeStyles) []string {
 	return []string{
-		st.renderKeyHint("n", "new"),
 		st.renderKeyHint("↵", "open"),
 		st.renderKeyHint("s", "swap"),
 		st.renderKeyHint("L/R", "lead/rev"),
