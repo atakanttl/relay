@@ -268,12 +268,38 @@ func (r *runner) suspend(phase, reason string) error {
 func (r *runner) resume() error {
 	run := r.run
 	phase := run.PrevPhase
-	if run.Phase == PhaseNeedsYou {
+	wasNeedsYou := run.Phase == PhaseNeedsYou
+	if wasNeedsYou {
 		r.globalRound = 0
+		if run.Config.LeadSelf && run.IntegrationWorktree != "" {
+			if _, err := CommitLeftovers(run.IntegrationWorktree, "team: caller lead update"); err != nil {
+				return err
+			}
+		}
 	}
 	run.PrevPhase, run.NeedsYouReason = "", ""
 	for _, ts := range run.Tasks {
+		if wasNeedsYou && run.Config.LeadSelf && ts.Status == TaskBlocked {
+			if ts.Worktree != "" {
+				if err := r.syncTask(ts); err != nil {
+					return err
+				}
+			}
+			if err := r.delivered(ts.ID); err != nil {
+				return err
+			}
+			next := r.next(ts.ID)
+			next.blocked = true
+			next.prompt = "The Lead addressed your blocking request. Inspect the merged changes and continue your task."
+			ts.Status = TaskQueued
+			continue
+		}
 		if ts.Status == TaskFailed || ts.Status == TaskEscalated {
+			if wasNeedsYou && run.Config.LeadSelf && ts.Worktree != "" {
+				if err := r.syncTask(ts); err != nil {
+					return err
+				}
+			}
 			ts.Status = TaskQueued
 			ts.FixRounds = 0
 		}
@@ -400,6 +426,17 @@ func (r *runner) next(id string) *workerNext {
 
 func (r *runner) swap(c ControlCmd) error {
 	run := r.run
+	if c.Target == "lead" && strings.EqualFold(strings.TrimSpace(c.Model), "self") {
+		if !r.leadBusy {
+			if err := r.dropSession(&run.LeadSession); err != nil {
+				return err
+			}
+		}
+		run.Config.LeadSelf = true
+		run.Config.LeadPool = []string{"self"}
+		run.LeadModel = ModelRef{Spec: "self"}
+		return r.event("switch", c.Target, "assigned self")
+	}
 	m, err := r.cfg.ResolveAny(c.Model)
 	if err != nil {
 		return err
@@ -412,6 +449,7 @@ func (r *runner) swap(c ControlCmd) error {
 				return err
 			}
 		}
+		run.Config.LeadSelf = false
 		run.LeadModel = ref
 	case "reviewer":
 		run.ReviewerModel = &ref
@@ -853,6 +891,20 @@ func (r *runner) contract() error {
 		return r.transition(PhaseBuilding)
 	}
 	wt := run.IntegrationWorktree
+	if run.Config.LeadSelf {
+		// Caller-as-lead already committed shared contract files on BaseCommit.
+		if strings.TrimSpace(c.Check) != "" {
+			result, err := await(r, r.checkFunc("contract", wt, c.Check))
+			if err != nil {
+				return err
+			}
+			if failure := r.checkFailure("contract", result); failure != "" {
+				return r.leadSelfPause("contract check failed: " + failure)
+			}
+		}
+		run.ContractMerged = true
+		return r.transition(PhaseBuilding)
+	}
 	base, err := resolveBaseCommit(wt, "HEAD")
 	if err != nil {
 		return err
@@ -1113,7 +1165,10 @@ func (r *runner) build() error {
 				if errors.Is(err, errInterrupted) {
 					return err
 				}
-				ts.Status, ts.LastError = TaskFailed, err.Error()
+				if ts.Status != TaskBlocked && ts.Status != TaskEscalated {
+					ts.Status = TaskFailed
+				}
+				ts.LastError = err.Error()
 				return fmt.Errorf("task %s: %w", ts.ID, err)
 			}
 			return r.save()
@@ -1296,7 +1351,15 @@ func (r *runner) checkTask(task *TaskSpec, ts *TaskState) error {
 	return nil
 }
 
+func (r *runner) leadSelfPause(reason string) error {
+	return fmt.Errorf("lead=self needs you in %s (%s): %s — fix in the integration worktree and run `relay team resume %s`",
+		r.run.IntegrationWorktree, r.run.IntegrationBranch, strings.TrimSpace(reason), r.run.ID)
+}
+
 func (r *runner) leadCommit(prompt, message string) error {
+	if r.run.Config.LeadSelf {
+		return r.leadSelfPause(prompt)
+	}
 	if _, err := r.roleTurn(false, prompt); err != nil {
 		return err
 	}
@@ -1406,6 +1469,14 @@ func (r *runner) integrate() error {
 		return err
 	}
 	if len(requests) > 0 {
+		if run.Config.LeadSelf {
+			for _, id := range ids {
+				if err := r.delivered(id); err != nil {
+					return err
+				}
+			}
+			return r.leadSelfPause("Deferred requests:\n" + strings.Join(requests, "\n"))
+		}
 		if err := r.leadCommit("Handle these deferred requests in the integration worktree:\n"+strings.Join(requests, "\n"), "team: apply deferred requests"); err != nil {
 			return err
 		}

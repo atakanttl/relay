@@ -77,6 +77,7 @@ relay team "Add OAuth2 device flow, token refresh, and status command"   # inlin
 relay team DESIGN.md                                                     # from a spec file
 relay team -f DESIGN.md "Focus on providers and CLI"                     # spec file + extra instructions
 relay team - < brief.txt                                                 # read the prompt from stdin
+relay team start --plan plan.json --lead self --workers all --yes        # caller-as-lead (no Lead spawned)
 relay team DESIGN.md --lead opus --workers all                           # every model in your roster
 relay team DESIGN.md -t small                                            # saved preset (small, full, ...)
 relay team DESIGN.md --bg                                                # start and return immediately
@@ -96,7 +97,7 @@ relay team finish [id] [--merge]          # merge the integration branch into th
 relay team clean [id]                     # stop everything, remove worktrees and branches
 ```
 
-The lead turns your prompt or spec into a plan of tasks with **disjoint file ownership** and writes an optional frozen **contract** (shared types, stubs) in an integration worktree. Workers build their tasks in parallel worktrees, spread across your subscriptions, and plain Go does the rest: wave merges, checks, failure attribution back to the owning worker, and switching models when a quota runs out. Watch and steer runs in the TUI's third tab (**Teams**): launch runs, review plans, swap models, and edit presets and your roster.
+The lead turns your prompt or spec into a plan of tasks with **disjoint file ownership** and writes an optional frozen **contract** (shared types, stubs) in an integration worktree — or when invoked from an agent with `--plan plan.json --lead self`, the calling agent acts as the lead itself with zero extra lead spawns. Workers build their tasks in parallel worktrees, spread across your subscriptions, and plain Go does the rest: wave merges, checks, failure attribution back to the owning worker, and switching models when a quota runs out. Watch and steer runs in the TUI's third tab (**Teams**): review plans, swap models (with `←→`/`Tab` effort cycling), attach, finish/clean, and edit presets and your roster (spawning stays in CLI/agents, just like the Sessions tab).
 
 ## Permissions & Safety
 

@@ -685,6 +685,37 @@ func TestTeamEndToEndHeadless(t *testing.T) {
 			t.Errorf("checkout not clean: %q", got)
 		}
 	})
+
+	t.Run("caller-as-lead with --plan and --lead self (no spec, no lead spawn)", func(t *testing.T) {
+		repo := setupE2E(t, false)
+		inProcessRunner(t)
+		planJSON := `{
+  "version": 1,
+  "summary": "caller planned",
+  "parallel": { "workers": 2, "reason": "a and b parallel, c depends on both" },
+  "check": "test -f a/out.txt && test -f b/out.txt",
+  "tasks": [
+    { "id": "a", "title": "A", "description": "build a", "owns": ["a/**"], "size": "small", "check": "test -f a/out.txt" },
+    { "id": "b", "title": "B", "description": "build b", "owns": ["b/**"], "size": "small", "check": "test -f b/out.txt" },
+    { "id": "c", "title": "C", "description": "build c", "owns": ["c/**"], "depends_on": ["a", "b"], "size": "small", "check": "test -f c/out.txt" }
+  ]
+}`
+		planPath := filepath.Join(t.TempDir(), "plan.json")
+		if err := os.WriteFile(planPath, []byte(planJSON), 0600); err != nil {
+			t.Fatal(err)
+		}
+
+		out := runTeamCLI(t, "start", "--plan", planPath, "--lead", "self", "--yes", "--backend", "headless")
+		id := onlyRunID(t)
+		requireText(t, out, "lead     self", "team "+id+" · ")
+		done := waitForPhase(t, id, team.PhaseDone)
+		if done.LeadSession != "" {
+			t.Errorf("expected no LeadSession in --lead self mode, got %q", done.LeadSession)
+		}
+		assertBuilt(t, repo, done.IntegrationBranch, false)
+		requireText(t, runTeamCLI(t, "finish", id, "--merge"), "merged")
+		assertBuilt(t, repo, "main", false)
+	})
 }
 
 func gitShowErr(repo, ref string) (string, error) {

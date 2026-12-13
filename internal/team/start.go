@@ -6,6 +6,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
+	"strings"
 	"syscall"
 	"time"
 
@@ -15,10 +17,11 @@ import (
 	"github.com/atakanttl/relay/internal/state"
 )
 
-// StartOpts is shared by the CLI and wizard. Each model list accepts comma
+// StartOpts is shared by CLI entrypoints. Each model list accepts comma
 // separated entries as well as individual specs.
 type StartOpts struct {
 	CWD, SpecFile, Prompt, StdinData string
+	PlanFile                         string
 	Preset                           string
 	Lead, Workers, Large, Reviewer   []string
 	Check                            string
@@ -69,14 +72,75 @@ func InitRun(cfg *config.Config, opts StartOpts) (*RunState, *Spec, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	spec, err := LoadSpec(opts.SpecFile, opts.Prompt, opts.StdinData)
-	if err != nil {
-		return nil, nil, err
+	hasSpec := strings.TrimSpace(opts.SpecFile) != "" || strings.TrimSpace(opts.Prompt) != "" || strings.TrimSpace(opts.StdinData) != ""
+	var spec *Spec
+	if hasSpec || strings.TrimSpace(opts.PlanFile) == "" {
+		spec, err = LoadSpec(opts.SpecFile, opts.Prompt, opts.StdinData)
+		if err != nil {
+			return nil, nil, err
+		}
+	} else {
+		spec = &Spec{Source: "plan"}
 	}
 	rc, lead, _, _, reviewers, err := ResolveEffectiveConfig(cfg, opts)
 	if err != nil {
 		return nil, nil, err
 	}
+	if rc.LeadSelf && strings.TrimSpace(opts.PlanFile) == "" {
+		return nil, nil, errors.New("--lead self requires --plan <plan.json>")
+	}
+
+	now := time.Now().UTC()
+	var prePlan *Plan
+	var preTasks map[string]*TaskState
+	preWaves := 0
+	if pf := strings.TrimSpace(opts.PlanFile); pf != "" {
+		raw, rerr := os.ReadFile(pf)
+		if rerr != nil {
+			return nil, nil, fmt.Errorf("read plan %s: %w", pf, rerr)
+		}
+		prePlan, err = ParsePlan(raw)
+		if err != nil {
+			return nil, nil, fmt.Errorf("parse plan %s: %w", pf, err)
+		}
+		filesOut, ferr := git(repo.Root, "ls-files", "-z")
+		if ferr != nil {
+			return nil, nil, ferr
+		}
+		errs := ValidatePlan(prePlan, ValidatePlanOpts{
+			TOC:          spec.TOC,
+			RepoFiles:    strings.Split(filesOut, "\x00"),
+			ParallelMax:  cfg.EffectiveParallelMax(),
+			ResolveModel: func(s string) error { _, err := cfg.ResolveAny(s); return err },
+		})
+		if err := errors.Join(errs...); err != nil {
+			return nil, nil, fmt.Errorf("invalid plan %s: %w", pf, err)
+		}
+		prev := slices.Clone(prePlan.Tasks)
+		refs, aerr := AssignPlanModels(cfg, prePlan, rc.WorkerPool, rc.LargePool, nil, now)
+		if aerr != nil {
+			return nil, nil, aerr
+		}
+		preTasks = make(map[string]*TaskState, len(prePlan.Tasks))
+		for i, task := range prePlan.Tasks {
+			if task.ID == "lead" || task.ID == "reviewer" {
+				return nil, nil, fmt.Errorf("task %q conflicts with a team session name", task.ID)
+			}
+			if prev[i].Model != "" {
+				m, merr := cfg.ResolveAny(prev[i].Model)
+				if merr != nil {
+					return nil, nil, merr
+				}
+				refs[i], prePlan.Tasks[i].Model = ToModelRef(m), m.Spec
+			}
+			preWaves = max(preWaves, task.Wave)
+			preTasks[task.ID] = &TaskState{
+				ID: task.ID, Title: task.Title, Size: task.Size,
+				Wave: task.Wave, Model: refs[i], Status: TaskQueued,
+			}
+		}
+	}
+
 	chosen, err := backend.DetectBackend(opts.Backend)
 	if err != nil {
 		return nil, nil, err
@@ -94,16 +158,37 @@ func InitRun(cfg *config.Config, opts StartOpts) (*RunState, *Spec, error) {
 	if _, err := SaveSpec(id, spec.Content); err != nil {
 		return nil, nil, err
 	}
+	if prePlan != nil {
+		if err := SavePlan(id, prePlan); err != nil {
+			return nil, nil, err
+		}
+	}
 	wt, branch, err := CreateIntegrationWorktree(repo.Root, id, repo.Commit)
 	if err != nil {
 		return nil, nil, err
 	}
-	now := time.Now().UTC()
+	phase := PhasePlanning
+	contractMerged := false
+	currentWave := 0
+	tasks := map[string]*TaskState{}
+	if prePlan != nil {
+		tasks = preTasks
+		if !opts.AutoApprove {
+			phase = PhaseReview
+		} else if prePlan.Contract != nil {
+			phase = PhaseContract
+		} else {
+			contractMerged = true
+			currentWave = 1
+			phase = PhaseBuilding
+		}
+	}
 	run := &RunState{
 		ID: id, Repo: repo.Root, BaseCommit: repo.Commit, BaseBranch: repo.Branch,
 		IntegrationWorktree: wt, IntegrationBranch: branch, Backend: chosen,
-		SpecSource: spec.Source, TOC: spec.TOC, Config: rc, Phase: PhasePlanning,
-		LeadModel: lead[0], Tasks: map[string]*TaskState{}, Holds: map[string]Hold{},
+		SpecSource: spec.Source, TOC: spec.TOC, Config: rc, Phase: phase,
+		CurrentWave: currentWave, TotalWaves: preWaves, ContractMerged: contractMerged,
+		LeadModel: lead[0], Tasks: tasks, Holds: map[string]Hold{},
 		CreatedAt: now, UpdatedAt: now,
 	}
 	if len(reviewers) > 0 {

@@ -1,8 +1,6 @@
 package tui
 
 import (
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -333,77 +331,21 @@ func TestPlanReviewValidationBlockingParallelAndBrief(t *testing.T) {
 	}
 }
 
-func TestWizardInlinePromptAndDesignMD(t *testing.T) {
-	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module example.com/test\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "DESIGN.md"), []byte("# Design\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
-
-	var launched []team.StartOpts
+func TestTeamTabHasNoSpawnWizard(t *testing.T) {
 	m, _ := testTeamModel(nil, nil)
 	m.activeTab = tabTeams
-	m.teams.cwdFn = func() string { return dir }
-	m.teams.launchRunFn = func(_ *config.Config, opts team.StartOpts) (*team.RunState, error) {
-		launched = append(launched, opts)
-		return sampleRun("w1z1", team.PhasePlanning), nil
-	}
 
-	// Case 1: Inline prompt only (no DESIGN.md)
+	view := m.View()
+	if !strings.Contains(view, "relay team ...") {
+		t.Fatalf("expected empty Teams tab to direct users to CLI/agent spawning:\n%s", view)
+	}
+	if strings.Contains(view, "new") {
+		t.Fatalf("expected no 'n new' spawn hint in Teams tab:\n%s", view)
+	}
 	next, _ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'n'}})
 	m = next.(Model)
-	if m.teams.wizard == nil {
-		t.Fatal("expected wizard to open on 'n'")
-	}
-	for _, r := range "Add OAuth2 device flow" {
-		next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
-		m = next.(Model)
-	}
-	// Step 1 (Enter -> Preset) -> Step 2 (Enter -> Adjust) -> Step 3 ('n' -> Check) -> Step 4 (Enter -> Start) -> Step 5 (Enter -> Launch)
-	for i := range 5 {
-		key := tea.KeyMsg{Type: tea.KeyEnter}
-		if i == 2 {
-			key = tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'n'}}
-		}
-		next, _ = m.Update(key)
-		m = next.(Model)
-	}
-	if m.teams.wizard != nil {
-		t.Fatal("expected wizard to close after final enter")
-	}
-	if len(launched) != 1 {
-		t.Fatalf("expected 1 launched run, got %d", len(launched))
-	}
-	if launched[0].Prompt != "Add OAuth2 device flow" || launched[0].SpecFile != "" {
-		t.Fatalf("unexpected inline opts: %+v", launched[0])
-	}
-	if launched[0].Check != "go build ./... && go vet ./... && go test ./..." {
-		t.Fatalf("expected detected go check, got %q", launched[0].Check)
-	}
-
-	// Case 2: Selected DESIGN.md
-	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'n'}})
-	m = next.(Model)
-	// Tab to file list, space to select DESIGN.md (sorted first), 'n' to advance to Preset
-	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyTab})
-	m = next.(Model)
-	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{' '}})
-	m = next.(Model)
-	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'n'}})
-	m = next.(Model)
-	// Step 2 (Enter -> Adjust) -> Step 3 ('n' -> Check) -> Step 4 (Enter -> Start) -> Step 5 (Enter -> Launch)
-	for i := range 4 {
-		key := tea.KeyMsg{Type: tea.KeyEnter}
-		if i == 1 {
-			key = tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'n'}}
-		}
-		next, _ = m.Update(key)
-		m = next.(Model)
-	}
-	if len(launched) != 2 || launched[1].SpecFile != "DESIGN.md" {
-		t.Fatalf("expected DESIGN.md in second launch, got %+v", launched)
+	if m.teams.capturesGlobalKeys() {
+		t.Fatal("expected pressing 'n' in Teams tab not to open a spawn wizard")
 	}
 }
 

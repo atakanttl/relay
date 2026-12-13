@@ -653,3 +653,182 @@ func TestRunnerPlanRetry(t *testing.T) {
 		t.Fatal("expected plan retry")
 	}
 }
+
+func TestInitRunLeadSelfRequiresPlan(t *testing.T) {
+	testStateHome(t)
+	t.Setenv("RELAY_DEPTH", "0")
+	repo, _ := newTestRepo(t)
+	cfg := config.DefaultConfig()
+	_, _, err := InitRun(cfg, StartOpts{
+		CWD:    repo,
+		Prompt: "build something",
+		Lead:   []string{"self"},
+	})
+	if err == nil || !strings.Contains(err.Error(), "--plan") {
+		t.Fatalf("expected --lead self without --plan error, got %v", err)
+	}
+}
+
+func TestRunnerPlanLeadSelfNoLeadSpawns(t *testing.T) {
+	testStateHome(t)
+	t.Setenv("RELAY_DEPTH", "0")
+	repo, _ := newTestRepo(t)
+	// Caller-as-lead pre-commits shared contract on base commit.
+	writeFile(t, repo, "shared/types.txt", "type Shared struct{}")
+	gitRun(t, repo, "add", "shared/types.txt")
+	gitRun(t, repo, "commit", "-q", "-m", "contract")
+
+	plan := &Plan{
+		Version:  1,
+		Summary:  "caller planned work",
+		Parallel: ParallelSpec{Workers: 2, Reason: "two independent tasks"},
+		Contract: &ContractSpec{
+			Description: "shared types",
+			Owns:        []string{"shared/**"},
+			Check:       "test -f shared/types.txt",
+		},
+		Tasks: []TaskSpec{
+			{ID: "a", Title: "A", Description: "build a", Owns: []string{"a.go"}, Size: "small", Check: "test -f a.go"},
+			{ID: "b", Title: "B", Description: "build b", Owns: []string{"b.go"}, Size: "small", DependsOn: []string{"a"}, Check: "test -f b.go"},
+		},
+	}
+	planPath := filepath.Join(t.TempDir(), "plan.json")
+	if err := os.WriteFile(planPath, []byte(mustJSON(t, plan)), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.DefaultConfig()
+	run, _, err := InitRun(cfg, StartOpts{
+		CWD:         repo,
+		PlanFile:    planPath,
+		Lead:        []string{"self"},
+		Workers:     []string{"pi:hydrogen"},
+		AutoApprove: true,
+		Backend:     "headless",
+	})
+	if err != nil {
+		t.Fatalf("InitRun: %v", err)
+	}
+	if !run.Config.LeadSelf || run.LeadModel.Spec != "self" {
+		t.Fatalf("expected LeadSelf=true, got %+v", run.Config)
+	}
+	if run.Phase != PhaseContract {
+		t.Fatalf("expected PhaseContract with pre-plan + contract, got %s", run.Phase)
+	}
+
+	leadSpawns := 0
+	deps := RunnerDeps{
+		Clock:               func() time.Time { return time.Date(2026, 4, 1, 12, 0, 0, 0, time.UTC) },
+		ControlPollInterval: 5 * time.Millisecond,
+		Kill:                func(string) error { return nil },
+		Reconcile:           func() ([]*state.Session, error) { return nil, nil },
+		DetectQuota:         func(*state.Session, error, string, time.Time) backend.QuotaInfo { return backend.QuotaInfo{} },
+		Spawn: func(_ context.Context, _ *config.Config, o backend.SpawnOpts) (*backend.TurnResult, error) {
+			if strings.HasSuffix(o.Name, "-lead") {
+				leadSpawns++
+				t.Errorf("unexpected lead spawn in --lead self mode: %s", o.Name)
+			}
+			file := "a.go"
+			if strings.Contains(o.Name, "-b") {
+				file = "b.go"
+			}
+			if err := put(o.CWD, file, "built "+file); err != nil {
+				return nil, err
+			}
+			return &backend.TurnResult{Session: &state.Session{Name: o.Name, Status: "alive", Activity: "idle"}, Output: "done"}, nil
+		},
+	}
+	if err := Run(t.Context(), cfg, run.ID, deps); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if leadSpawns != 0 {
+		t.Fatalf("expected 0 lead spawns, got %d", leadSpawns)
+	}
+	final, err := LoadRun(run.ID)
+	if err != nil || final.Phase != PhaseDone {
+		t.Fatalf("expected PhaseDone, got %+v (%v)", final, err)
+	}
+}
+
+func TestRunnerLeadSelfBlockingRequestResume(t *testing.T) {
+	testStateHome(t)
+	t.Setenv("RELAY_DEPTH", "0")
+	repo, _ := newTestRepo(t)
+	plan := &Plan{
+		Version:  1,
+		Summary:  "request escalation",
+		Parallel: ParallelSpec{Workers: 1, Reason: "one task"},
+		Tasks: []TaskSpec{
+			{ID: "a", Title: "A", Description: "needs shared dep", Owns: []string{"a.go"}, Size: "small", Check: "test -f shared.dep"},
+		},
+	}
+	planPath := filepath.Join(t.TempDir(), "plan.json")
+	if err := os.WriteFile(planPath, []byte(mustJSON(t, plan)), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.DefaultConfig()
+	run, _, err := InitRun(cfg, StartOpts{
+		CWD:         repo,
+		PlanFile:    planPath,
+		Lead:        []string{"self"},
+		Workers:     []string{"pi:hydrogen"},
+		AutoApprove: true,
+		Backend:     "headless",
+	})
+	if err != nil {
+		t.Fatalf("InitRun: %v", err)
+	}
+
+	handledNeedsYou := false
+	deps := RunnerDeps{
+		Clock:               func() time.Time { return time.Date(2026, 4, 1, 12, 0, 0, 0, time.UTC) },
+		ControlPollInterval: 5 * time.Millisecond,
+		Kill:                func(string) error { return nil },
+		LookupSession:       func(name string) (*state.Session, error) { return &state.Session{Name: name, Status: "alive", Activity: "idle"}, nil },
+		Reconcile:           func() ([]*state.Session, error) { return nil, nil },
+		DetectQuota:         func(*state.Session, error, string, time.Time) backend.QuotaInfo { return backend.QuotaInfo{} },
+		Spawn: func(_ context.Context, _ *config.Config, o backend.SpawnOpts) (*backend.TurnResult, error) {
+			if strings.HasSuffix(o.Name, "-lead") {
+				t.Errorf("unexpected lead spawn: %s", o.Name)
+			}
+			_ = put(o.CWD, "a.go", "work")
+			_ = put(o.CWD, RequestsFile, "- Please add shared.dep")
+			return &backend.TurnResult{Session: &state.Session{Name: o.Name, Status: "alive", Activity: "idle"}, Output: "requested shared.dep"}, nil
+		},
+		Send: func(_ context.Context, _ *config.Config, o backend.SendOpts) (*backend.TurnResult, error) {
+			return &backend.TurnResult{Session: &state.Session{Name: o.Name, Status: "alive", Activity: "idle"}, Output: "continued"}, nil
+		},
+		Sleep: func(context.Context, time.Duration) error {
+			cur, err := LoadRun(run.ID)
+			if err != nil {
+				return err
+			}
+			if cur.Phase == PhaseNeedsYou && !handledNeedsYou {
+				handledNeedsYou = true
+				if !strings.Contains(cur.NeedsYouReason, "shared.dep") || !strings.Contains(cur.NeedsYouReason, cur.IntegrationWorktree) {
+					t.Errorf("unexpected NeedsYouReason: %q", cur.NeedsYouReason)
+				}
+				// Caller edits integration worktree directly and resumes.
+				if err := put(cur.IntegrationWorktree, "shared.dep", "ok"); err != nil {
+					return err
+				}
+				if _, err := SendControl(run.ID, ControlCmd{Action: CmdResume}); err != nil {
+					return err
+				}
+			}
+			return nil
+		},
+	}
+
+	if err := Run(t.Context(), cfg, run.ID, deps); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if !handledNeedsYou {
+		t.Fatal("expected runner to pause in PhaseNeedsYou for caller-as-lead blocking request")
+	}
+	final, err := LoadRun(run.ID)
+	if err != nil || final.Phase != PhaseDone {
+		t.Fatalf("expected PhaseDone after caller resolved request and resumed, got %+v (%v)", final, err)
+	}
+}

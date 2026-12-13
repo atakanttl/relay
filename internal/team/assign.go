@@ -64,9 +64,22 @@ func ResolveEffectiveConfig(cfg *config.Config, opts StartOpts) (RunConfig, []Mo
 			break
 		}
 	}
-	lead, err := resolvePool(cfg, firstPool(opts.Lead, preset.Lead, defaults.Lead, firstDefault))
-	if err != nil {
-		return rc, nil, nil, nil, nil, fmt.Errorf("lead: %w", err)
+	rawLead := firstPool(opts.Lead, preset.Lead, defaults.Lead, firstDefault)
+	var lead []ModelRef
+	if isLeadSelfPool(rawLead) {
+		rc.LeadSelf = true
+		lead = []ModelRef{{Spec: "self"}}
+	} else {
+		for _, s := range rawLead {
+			if strings.EqualFold(strings.TrimSpace(s), "self") {
+				return rc, nil, nil, nil, nil, fmt.Errorf("lead: %q cannot be combined with other lead models", "self")
+			}
+		}
+		var err error
+		lead, err = resolvePool(cfg, rawLead)
+		if err != nil {
+			return rc, nil, nil, nil, nil, fmt.Errorf("lead: %w", err)
+		}
 	}
 	workers, err := resolvePool(cfg, firstPool(opts.Workers, preset.Workers, defaults.Workers, []string{"all"}))
 	if err != nil {
@@ -89,6 +102,21 @@ func ResolveEffectiveConfig(cfg *config.Config, opts StartOpts) (RunConfig, []Mo
 	rc.LeadPool, rc.WorkerPool = modelSpecs(lead), modelSpecs(workers)
 	rc.LargePool, rc.ReviewerPool = modelSpecs(large), modelSpecs(reviewer)
 	return rc, lead, workers, large, reviewer, nil
+}
+
+func isLeadSelfPool(specs []string) bool {
+	if len(specs) == 0 {
+		return false
+	}
+	var cleaned []string
+	for _, s := range specs {
+		for _, part := range strings.Split(s, ",") {
+			if t := strings.TrimSpace(part); t != "" {
+				cleaned = append(cleaned, t)
+			}
+		}
+	}
+	return len(cleaned) == 1 && strings.EqualFold(cleaned[0], "self")
 }
 
 func firstPool(pools ...[]string) []string {

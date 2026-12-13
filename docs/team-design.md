@@ -71,8 +71,9 @@ relay team DESIGN.md -t full --lead neon               # preset + one-off overri
 | Flag | Meaning |
 |---|---|
 | `-f, --file <path>` | Read spec/context from a file (combinable with a positional prompt or stdin, same as `relay spawn -f`) |
+| `-p, --plan <path>` | Pre-written `plan.json` (skips planning; spec becomes optional) |
 | `-t, --preset <name>` | Saved team (§10) |
-| `--lead <model>` | Lead model. Comma list = fallback order (`opus,astra`) |
+| `--lead <model>` | Lead model. Comma list = fallback order (`opus,astra`), or `self` (caller-as-lead: requires `--plan`, spawns no Lead, pauses in `needs-you` on requests/escalations) |
 | `--workers <list>` | Worker pool: models, `all` (the roster), `-<brand or model>` exclusions. Order = preference and fallback order |
 | `--large <list>` | Optional pool for tasks the lead marks `size: large` (default: the worker pool) |
 | `--reviewer <model>` | Optional final review |
@@ -142,14 +143,15 @@ A third tab joins the existing two: **`1 Models & Aliases · 2 Sessions · 3 Tea
 │                           ││        → continued on pi:hydrogen in the same worktree           │
 │                           ││ 14:05 codex: check failed (race in fetchAppServer) → fix round 1 │
 └───────────────────────────┘└──────────────────────────────────────────────────────────────────┘
- n new · enter open · s swap model · L lead · w workers · o attach task · d diff · p pause · f finish · x stop
+ enter open · s swap model · L lead · w workers · o attach task · d diff · p pause · f finish · x stop · P presets
 ```
 
 ### 6.2 Keys
 
+Teams are started from the CLI or from an agent (matching the `Sessions` tab, which monitors and steers without spawning).
+
 | Key | Action |
 |---|---|
-| `n` | New run wizard (§6.3) |
 | `enter` | Open the selected run. During the plan checkpoint this opens plan review (§6.4) |
 | `s` | Swap the selected task's model, using the model picker (§6.5) |
 | `L` / `R` | Swap the lead / the reviewer |
@@ -163,15 +165,7 @@ A third tab joins the existing two: **`1 Models & Aliases · 2 Sessions · 3 Tea
 | `x` | Stop the run (confirms) |
 | `P` | Presets and roster editor (§6.6) |
 
-### 6.3 New-run wizard (`n`)
-
-1. **Goal / spec:** type a prompt directly (or press `e` to write it in `$EDITOR`), optionally pick a `*.md` file from the repo (`DESIGN.md` is offered as a shortcut if present, never required), or combine both.
-2. **Team:** pick a preset (`small` = neon + hydrogen, `full` = opus + all, …). The resolved lead and workers are shown with their plan keys.
-3. **Adjust (optional):** change the lead (single picker), workers (multi-select, with an `all` toggle and exclusions), large pool, reviewer, `--parallel`, `--on-limit`, and a "review contract" toggle (off by default).
-4. **Check:** pre-filled from a detected toolchain (`go build ./... && go vet ./... && go test ./...` when `go.mod` exists, etc.). The lead may propose something better, which you'll see at the checkpoint.
-5. **Start:** launches the run in the background (§11) and opens it.
-
-### 6.4 Plan review (the checkpoint)
+### 6.3 Plan review (the checkpoint)
 
 ```text
 plan t4k2 · 5 tasks · 3 waves · 3 parallel workers ("3 independent providers; the CLI depends on them")

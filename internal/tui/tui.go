@@ -288,17 +288,6 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
-	case wizardEditorDoneMsg:
-		if m.teams.wizard != nil {
-			if msg.err != nil {
-				m.setErr("Editor: " + msg.err.Error())
-			} else if msg.content != "" {
-				m.teams.wizard.prompt = msg.content
-				m.setStatus("Updated prompt from $EDITOR")
-			}
-		}
-		return m, nil
-
 	case planEditDoneMsg:
 		if m.teams.planView != nil {
 			if msg.err != nil {
