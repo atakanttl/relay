@@ -61,6 +61,10 @@ func run(args []string) error {
 		return cmdKillAll(args[1:])
 	case "race":
 		return cmdRace(args[1:])
+	case "team":
+		// Loads config itself, only for the subcommands that need it, so
+		// ls/status/clean keep working with a broken config.json.
+		return cmdTeam(args[1:])
 	}
 
 	cfg, err := config.Load()
@@ -1002,6 +1006,7 @@ Usage:
   relay help                              Show this help
 
 ` + raceHelp + `
+` + teamHelpShort + `
 Agents:
   pi, codex, claude, agy (gemini), opencode
 
