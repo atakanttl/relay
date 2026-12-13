@@ -70,6 +70,9 @@ type SpawnOpts struct {
 	Worktree   bool   // create an isolated git worktree for this session
 	BaseCommit string // optional commit or ref for the worktree (defaults to HEAD)
 	Timeout    int    // seconds
+	// NoParent leaves ParentTerminalID empty on hc so team workers don't
+	// collide with the caller's `relay wait --all/--any`.
+	NoParent bool
 
 	generation         string
 	worktreePath       string
@@ -85,6 +88,10 @@ type SendOpts struct {
 	Prompt  string
 	BG      bool
 	Timeout int
+	// Model/Effort optionally override the session's model/effort in place
+	// (headless pi and opencode only).
+	Model  string
+	Effort string
 }
 
 // TurnResult is returned by Spawn and Send.
@@ -124,6 +131,14 @@ func generateName(brand string) string {
 
 // Spawn creates a new persistent subagent session and runs its first turn.
 func Spawn(cfg *config.Config, opts SpawnOpts) (*TurnResult, error) {
+	return SpawnContext(context.Background(), cfg, opts)
+}
+
+// SpawnContext is Spawn with per-turn cancellation: cancelling ctx stops only this worker's turn.
+func SpawnContext(ctx context.Context, cfg *config.Config, opts SpawnOpts) (*TurnResult, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	nextDepth, err := checkAndNextRelayDepth()
 	if err != nil {
 		return nil, err
@@ -266,12 +281,12 @@ func Spawn(cfg *config.Config, opts SpawnOpts) (*TurnResult, error) {
 	var res *TurnResult
 	var launched bool
 	if chosenBackend == "hc" {
-		res, launched, err = spawnHC(brandCfg, opts)
+		res, launched, err = spawnHC(ctx, brandCfg, opts)
 	} else {
 		if opts.BG {
 			fmt.Fprintln(os.Stderr, "relay: note: --bg is only asynchronous on the Herdr (hc) backend; running synchronously on headless")
 		}
-		res, launched, err = spawnHeadless(brandCfg, opts)
+		res, launched, err = spawnHeadless(ctx, brandCfg, opts)
 	}
 	if err != nil {
 		if !launched {
@@ -292,6 +307,11 @@ func Spawn(cfg *config.Config, opts SpawnOpts) (*TurnResult, error) {
 // Send delivers a follow-up prompt to an existing live/resumable session,
 // serialized per session so concurrent sends never race on one CLI session ID.
 func Send(cfg *config.Config, opts SendOpts) (*TurnResult, error) {
+	return SendContext(context.Background(), cfg, opts)
+}
+
+// SendContext is Send with per-turn cancellation: cancelling ctx stops only this worker's turn.
+func SendContext(ctx context.Context, cfg *config.Config, opts SendOpts) (*TurnResult, error) {
 	if err := state.ValidateName(opts.Name); err != nil {
 		return nil, err
 	}
@@ -308,7 +328,7 @@ func Send(cfg *config.Config, opts SendOpts) (*TurnResult, error) {
 		return nil, err
 	}
 
-	lockCtx := context.Background()
+	lockCtx := ctx
 	var cancel context.CancelFunc
 	if opts.Timeout > 0 {
 		lockCtx, cancel = context.WithTimeout(lockCtx, time.Duration(opts.Timeout)*time.Second)
@@ -329,12 +349,37 @@ func Send(cfg *config.Config, opts SendOpts) (*TurnResult, error) {
 			return fmt.Errorf("agent %q not configured", sess.Brand)
 		}
 		if sess.Backend == "hc" {
-			res, err = sendHC(sess, opts)
+			res, err = sendHC(ctx, sess, opts)
 		} else {
 			if opts.BG {
 				fmt.Fprintln(os.Stderr, "relay: note: --bg is only asynchronous on the Herdr (hc) backend; running synchronously on headless")
 			}
-			res, err = sendHeadless(brandCfg, sess, opts, nextDepth)
+			if strings.TrimSpace(opts.Model) != "" || strings.TrimSpace(opts.Effort) != "" {
+				if sess.Brand != "pi" && sess.Brand != "opencode" {
+					return fmt.Errorf("in-place model switch is only supported for headless pi and opencode (session %q is %s)", sess.Name, sess.Brand)
+				}
+				if m := strings.TrimSpace(opts.Model); m != "" {
+					resolved, rerr := cfg.ResolveModel(sess.Brand, m)
+					if rerr != nil {
+						return rerr
+					}
+					opts.Model = resolved
+				} else {
+					opts.Model = sess.Model
+				}
+				if strings.TrimSpace(opts.Effort) != "" {
+					eff, verr := cfg.ValidateEffort(sess.Brand, opts.Model, opts.Effort)
+					if verr != nil {
+						return verr
+					}
+					opts.Effort = eff
+				} else if opts.Model != sess.Model {
+					opts.Effort = cfg.ResolveEffort(sess.Brand, opts.Model, sess.Effort)
+				} else {
+					opts.Effort = sess.Effort
+				}
+			}
+			res, err = sendHeadless(ctx, brandCfg, sess, opts, nextDepth)
 		}
 		return err
 	})
