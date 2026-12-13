@@ -1,6 +1,13 @@
 package backend
 
-import "testing"
+import (
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/atakanttl/relay/internal/config"
+)
 
 func TestParseCodexJSONL(t *testing.T) {
 	raw := `{"type":"thread.started","thread_id":"thr_123"}
@@ -64,5 +71,51 @@ func TestParseOpenCodeUsage(t *testing.T) {
 	}
 	if u.InputTokens != 90 || u.OutputTokens != 25 || u.CostUSD < 0.0049 || u.CostUSD > 0.0051 {
 		t.Fatalf("unexpected usage: %+v", u)
+	}
+}
+
+func TestSpawnHeadlessCodexPopulatesTranscriptPath(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	codexHome := t.TempDir()
+	t.Setenv("CODEX_HOME", codexHome)
+
+	now := time.Now().UTC()
+	dayDir := filepath.Join(codexHome, "sessions", now.Format("2006"), now.Format("01"), now.Format("02"))
+	if err := os.MkdirAll(dayDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sid := "019c8888-1111-2222-3333-abcdefabcdef"
+	rollout := filepath.Join(dayDir, "rollout-2026-12-13T10-00-00-"+sid+".jsonl")
+	if err := os.WriteFile(rollout, []byte(`{"type":"session_meta","payload":{"id":"`+sid+`","cwd":"/tmp","timestamp":"`+now.Format(time.RFC3339)+`"}}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	fakeCodex := filepath.Join(t.TempDir(), "fake-codex")
+	script := "#!/bin/sh\n" +
+		`echo '{"type":"thread.started","thread_id":"` + sid + `"}'` + "\n" +
+		`echo '{"type":"item.completed","item":{"type":"agent_message","text":"ok"}}'` + "\n"
+	if err := os.WriteFile(fakeCodex, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.DefaultConfig()
+	bc := cfg.Brands["codex"]
+	bc.Command = fakeCodex
+	cfg.Brands["codex"] = bc
+
+	res, err := Spawn(cfg, SpawnOpts{
+		Brand:   "codex",
+		Model:   "test-model",
+		Name:    "cx-headless",
+		CWD:     t.TempDir(),
+		Prompt:  "hi",
+		Backend: "headless",
+		Timeout: 10,
+	})
+	if err != nil {
+		t.Fatalf("Spawn: %v", err)
+	}
+	if res.Session.TranscriptPath != rollout {
+		t.Fatalf("TranscriptPath = %q, want %q", res.Session.TranscriptPath, rollout)
 	}
 }

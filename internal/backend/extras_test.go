@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -417,5 +418,108 @@ func TestSanitizeDisplayText(t *testing.T) {
 	want := "hello\tworld\nline2"
 	if got != want {
 		t.Fatalf("SanitizeDisplayText = %q, want %q", got, want)
+	}
+}
+
+func TestReconcileHeadlessDeadWorkerPID(t *testing.T) {
+	// Spawn and immediately reap a short-lived process to guarantee a dead PID.
+	deadCmd := exec.Command("sh", "-c", "exit 0")
+	if err := deadCmd.Run(); err != nil {
+		t.Fatal(err)
+	}
+	deadPID := deadCmd.Process.Pid
+
+	st := &state.Store{
+		Sessions: map[string]*state.Session{
+			"crashed-turn1": {
+				Name:      "crashed-turn1",
+				Brand:     "codex",
+				Backend:   "headless",
+				Status:    "alive",
+				Activity:  "busy",
+				WorkerPID: deadPID,
+				Turns:     0,
+			},
+			"crashed-turn2": {
+				Name:      "crashed-turn2",
+				Brand:     "codex",
+				Backend:   "headless",
+				Status:    "alive",
+				Activity:  "busy",
+				WorkerPID: deadPID,
+				Turns:     1,
+				SessionID: "thread-1",
+			},
+			"live-worker": {
+				Name:      "live-worker",
+				Brand:     "codex",
+				Backend:   "headless",
+				Status:    "alive",
+				Activity:  "busy",
+				WorkerPID: os.Getpid(),
+				Turns:     1,
+				SessionID: "thread-2",
+			},
+		},
+	}
+
+	reconcileStore(st, nil, false)
+
+	s1 := st.Sessions["crashed-turn1"]
+	if s1.WorkerPID != 0 || s1.Activity != "idle" || s1.Status != "exited" {
+		t.Fatalf("crashed-turn1: got pid=%d activity=%q status=%q", s1.WorkerPID, s1.Activity, s1.Status)
+	}
+	s2 := st.Sessions["crashed-turn2"]
+	if s2.WorkerPID != 0 || s2.Activity != "idle" || s2.Status != "alive" {
+		t.Fatalf("crashed-turn2: got pid=%d activity=%q status=%q", s2.WorkerPID, s2.Activity, s2.Status)
+	}
+	s3 := st.Sessions["live-worker"]
+	if s3.WorkerPID != os.Getpid() || s3.Activity != "busy" || s3.Status != "alive" {
+		t.Fatalf("live-worker should remain untouched: got pid=%d activity=%q status=%q", s3.WorkerPID, s3.Activity, s3.Status)
+	}
+}
+
+func TestPruneOlderThanProtectsActiveTeamSessions(t *testing.T) {
+	stateHome := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", stateHome)
+
+	writeRunPhase := func(id, phase string) {
+		dir := filepath.Join(stateHome, "relay", "teams", id)
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "run.json"), []byte(`{"id":"`+id+`","phase":"`+phase+`"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeRunPhase("t111", "review")
+	writeRunPhase("t222", "done")
+
+	old := time.Now().Add(-3 * time.Hour)
+	for _, s := range []*state.Session{
+		{Name: "t111-lead", Generation: "g1", Brand: "pi", Backend: "headless", Status: "alive", Activity: "idle", TeamRunID: "t111", CreatedAt: old, LastTurnAt: old},
+		{Name: "t222-lead", Generation: "g2", Brand: "pi", Backend: "headless", Status: "alive", Activity: "idle", TeamRunID: "t222", CreatedAt: old, LastTurnAt: old},
+		{Name: "standalone", Generation: "g3", Brand: "pi", Backend: "headless", Status: "alive", Activity: "idle", CreatedAt: old, LastTurnAt: old},
+	} {
+		if err := state.PutNew(s); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	killed, err := PruneOlderThan(time.Hour)
+	if err != nil {
+		t.Fatalf("PruneOlderThan: %v", err)
+	}
+	if len(killed) != 2 {
+		t.Fatalf("expected 2 pruned sessions, got %d: %+v", len(killed), killed)
+	}
+	if _, err := state.Get("t111-lead"); err != nil {
+		t.Fatalf("active team session t111-lead must be protected from stale prune: %v", err)
+	}
+	if _, err := state.Get("t222-lead"); err == nil {
+		t.Fatalf("finished team session t222-lead should have been pruned")
+	}
+	if _, err := state.Get("standalone"); err == nil {
+		t.Fatalf("stale standalone session should have been pruned")
 	}
 }

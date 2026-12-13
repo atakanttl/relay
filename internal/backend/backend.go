@@ -73,6 +73,9 @@ type SpawnOpts struct {
 	// NoParent leaves ParentTerminalID empty on hc so team workers don't
 	// collide with the caller's `relay wait --all/--any`.
 	NoParent bool
+	// TeamRunID marks sessions owned by an active relay team run so
+	// `relay prune --stale` will not kill idle team sessions mid-run.
+	TeamRunID string
 
 	generation         string
 	worktreePath       string
@@ -207,6 +210,7 @@ func SpawnContext(ctx context.Context, cfg *config.Config, opts SpawnOpts) (*Tur
 			Status:        "alive",
 			Activity:      "starting",
 			CWD:           opts.CWD,
+			TeamRunID:     opts.TeamRunID,
 			Turns:         0,
 			CreatedAt:     now,
 			LastTurnAt:    now,
@@ -230,6 +234,7 @@ func SpawnContext(ctx context.Context, cfg *config.Config, opts SpawnOpts) (*Tur
 				Status:        "alive",
 				Activity:      "starting",
 				CWD:           opts.CWD,
+				TeamRunID:     opts.TeamRunID,
 				Turns:         0,
 				CreatedAt:     now,
 				LastTurnAt:    now,

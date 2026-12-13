@@ -56,6 +56,7 @@ type Session struct {
 	CWD                string    `json:"cwd"`
 	TerminalID         string    `json:"terminal_id,omitempty"`        // hc terminal address
 	ParentTerminalID   string    `json:"parent_terminal_id,omitempty"` // hc caller terminal ID
+	TeamRunID          string    `json:"team_run_id,omitempty"`        // owning relay team run ID (protected from stale prune while active)
 	SessionID          string    `json:"session_id,omitempty"`         // CLI session/conversation/thread ID
 	TranscriptPath     string    `json:"transcript_path,omitempty"`    // structured JSONL transcript file
 	WorktreePath       string    `json:"worktree_path,omitempty"`

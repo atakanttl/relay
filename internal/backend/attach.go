@@ -137,13 +137,17 @@ func Attach(cfg *config.Config, name string) error {
 }
 
 func buildHeadlessAttachArgs(brandCfg config.BrandConfig, sess *state.Session) (bin string, args []string, extraEnv []string, err error) {
-	if sess.SessionID == "" {
+	if sess.SessionID == "" && !(sess.Brand == "pi" && sess.TranscriptPath != "") {
 		return "", nil, nil, fmt.Errorf("%s has no stored session ID to resume interactively", sess.Name)
 	}
 	bin = brandCfg.Command
 	switch sess.Brand {
 	case "pi":
-		args = []string{"--session-id", sess.SessionID, "--model", sess.Model}
+		if sess.TranscriptPath != "" {
+			args = []string{"--session", sess.TranscriptPath, "--model", sess.Model}
+		} else {
+			args = []string{"--session-id", sess.SessionID, "--model", sess.Model}
+		}
 		if sess.Effort != "" {
 			args = append(args, "--thinking", sess.Effort)
 		}

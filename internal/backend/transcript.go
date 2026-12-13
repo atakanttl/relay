@@ -185,6 +185,57 @@ func findCodexTranscript(cwd string, createdAt time.Time, selfName string) (stri
 	return findCodexTranscriptWithClaims(cwd, createdAt, claimed)
 }
 
+// findCodexTranscriptByID locates the Codex JSONL rollout file for an exact
+// thread/session ID (used by headless codex spawns and quota detection).
+func findCodexTranscriptByID(sessionID string, ref time.Time) string {
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" || strings.ContainsAny(sessionID, `/\*?[]`) {
+		return ""
+	}
+	codexDir, err := codexHomeDir()
+	if err != nil {
+		return ""
+	}
+	sessionsRoot := filepath.Join(codexDir, "sessions")
+	if ref.IsZero() {
+		ref = time.Now()
+	}
+	dateDirs := map[string]bool{}
+	for _, t := range []time.Time{ref, ref.UTC(), time.Now(), time.Now().UTC(), ref.Add(-24 * time.Hour), ref.Add(24 * time.Hour)} {
+		d := filepath.Join(sessionsRoot, t.Format("2006"), t.Format("01"), t.Format("02"))
+		dateDirs[d] = true
+	}
+	dirs := make([]string, 0, len(dateDirs))
+	for dir := range dateDirs {
+		dirs = append(dirs, dir)
+	}
+	sort.Strings(dirs)
+
+	// Fast path: Codex rollout filenames normally end with -<session_id>.jsonl.
+	for _, dir := range dirs {
+		matches, err := filepath.Glob(filepath.Join(dir, "rollout-*-"+sessionID+".jsonl"))
+		if err == nil && len(matches) > 0 {
+			sort.Strings(matches)
+			return matches[len(matches)-1]
+		}
+	}
+	// Fallback: inspect session_meta in rollout files from those date directories.
+	for _, dir := range dirs {
+		matches, err := filepath.Glob(filepath.Join(dir, "rollout-*.jsonl"))
+		if err != nil {
+			continue
+		}
+		sort.Strings(matches)
+		for _, p := range matches {
+			_, sid, _ := readCodexSessionMeta(p)
+			if sid == sessionID {
+				return p
+			}
+		}
+	}
+	return ""
+}
+
 func findCodexTranscriptWithClaims(cwd string, createdAt time.Time, claimed map[string]bool) (string, string) {
 	codexDir, err := codexHomeDir()
 	if err != nil {

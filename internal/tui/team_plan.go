@@ -73,7 +73,7 @@ func newTeamPlanView(
 		loadSpecFn = team.LoadSpecContent
 	}
 	if sendControlFn == nil {
-		sendControlFn = team.SendControl
+		sendControlFn = defaultSendTeamControl
 	}
 	if runDiffFn == nil {
 		runDiffFn = team.RunDiff

@@ -74,6 +74,40 @@ func TestBuildHeadlessAttachArgs(t *testing.T) {
 		}
 	}
 
+	// Headless pi with a private TranscriptPath must resume via --session <path>, not --session-id.
+	piWithTranscript := &state.Session{
+		Name:           "pi-transcript",
+		Brand:          "pi",
+		Model:          "anthropic/claude-haiku-5-5",
+		Effort:         "high",
+		Backend:        "headless",
+		SessionID:      "relay-12345",
+		TranscriptPath: "/tmp/relay/transcripts/pi-transcript-gen.jsonl",
+	}
+	_, piArgs, _, err := buildHeadlessAttachArgs(cfg.Brands["pi"], piWithTranscript)
+	if err != nil {
+		t.Fatalf("pi with transcript: unexpected err: %v", err)
+	}
+	piJoined := strings.Join(piArgs, " ")
+	if !strings.Contains(piJoined, "--session /tmp/relay/transcripts/pi-transcript-gen.jsonl") {
+		t.Fatalf("pi with transcript: args %q missing --session <TranscriptPath>", piJoined)
+	}
+	if strings.Contains(piJoined, "--session-id") {
+		t.Fatalf("pi with transcript: args %q must not pass --session-id", piJoined)
+	}
+
+	// Headless pi with TranscriptPath and empty SessionID must still attach cleanly.
+	piTranscriptOnly := &state.Session{
+		Name:           "pi-transcript-only",
+		Brand:          "pi",
+		Model:          "anthropic/claude-haiku-5-5",
+		Backend:        "headless",
+		TranscriptPath: "/tmp/relay/transcripts/pi-only.jsonl",
+	}
+	if _, _, _, err := buildHeadlessAttachArgs(cfg.Brands["pi"], piTranscriptOnly); err != nil {
+		t.Fatalf("pi transcript-only: unexpected err: %v", err)
+	}
+
 	// Missing session ID must fail cleanly.
 	if _, _, _, err := buildHeadlessAttachArgs(cfg.Brands["pi"], &state.Session{Name: "empty", Brand: "pi"}); err == nil {
 		t.Fatalf("expected error when SessionID is empty")

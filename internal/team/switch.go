@@ -40,7 +40,7 @@ type turnFunc func(context.Context) (*backend.TurnResult, error)
 func spawnTurn(cfg *config.Config, deps RunnerDeps, run *RunState, model ModelRef, name, cwd, prompt string) turnFunc {
 	opts := backend.SpawnOpts{
 		Brand: model.Brand, Model: model.Model, Effort: model.Effort, Name: name,
-		CWD: cwd, Prompt: prompt, Backend: run.Backend, NoParent: true, Worktree: false,
+		CWD: cwd, Prompt: prompt, Backend: run.Backend, NoParent: true, TeamRunID: run.ID, Worktree: false,
 		Timeout: run.Config.TurnTimeoutSec,
 	}
 	return func(ctx context.Context) (*backend.TurnResult, error) {

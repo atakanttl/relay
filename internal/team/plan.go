@@ -7,10 +7,11 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
+
+	"github.com/atakanttl/relay/internal/backend"
 )
 
 // ValidatePlanOpts configures plan validation.
@@ -380,7 +381,7 @@ func BuildRepoOverview(repoRoot string) string {
 }
 
 func gitLogOneline(repoRoot string, n int) string {
-	cmd := exec.Command("git", "-C", repoRoot, "log", fmt.Sprintf("-n%d", n), "--oneline")
+	cmd := backend.GitCmd(repoRoot, "log", fmt.Sprintf("-n%d", n), "--oneline")
 	out, err := cmd.Output()
 	if err != nil {
 		return ""
@@ -394,7 +395,7 @@ func listRepoFilesWithSizes(repoRoot string, maxFiles int) []string {
 	}
 
 	var relPaths []string
-	cmd := exec.Command("git", "-C", repoRoot, "ls-files")
+	cmd := backend.GitCmd(repoRoot, "ls-files")
 	if out, err := cmd.Output(); err == nil {
 		for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
 			if line != "" {

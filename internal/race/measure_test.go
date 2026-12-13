@@ -526,3 +526,38 @@ func TestTailFileLongLinesAcrossChunks(t *testing.T) {
 		t.Errorf("tail 1 len=%d", len(got))
 	}
 }
+
+func TestDiffDoesNotMutateGitIndex(t *testing.T) {
+	dir, base := newRepo(t)
+	write(t, dir, "untracked.txt", "hello\nworld\n")
+
+	before, err := GitStatus(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if before != "?? untracked.txt" {
+		t.Fatalf("unexpected initial status: %q", before)
+	}
+
+	stat, err := MeasureDiff(dir, base)
+	if err != nil {
+		t.Fatalf("MeasureDiff: %v", err)
+	}
+	if stat.Files != 1 || stat.Insertions != 2 {
+		t.Fatalf("MeasureDiff = %+v, want 1 file / 2 insertions", stat)
+	}
+	if full, err := DiffFull(dir, base); err != nil || !strings.Contains(full, "+hello") {
+		t.Fatalf("DiffFull = %q, %v", full, err)
+	}
+	if text, err := DiffStatText(dir, base); err != nil || !strings.Contains(text, "untracked.txt") {
+		t.Fatalf("DiffStatText = %q, %v", text, err)
+	}
+
+	after, err := GitStatus(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after != before {
+		t.Fatalf("git status changed after read-only diff: before=%q after=%q", before, after)
+	}
+}

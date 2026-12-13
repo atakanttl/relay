@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
@@ -111,11 +112,20 @@ func (t *teamTab) loadEvents(id string) ([]team.Event, error) {
 	return team.ReadEvents(id)
 }
 
+const tuiControlAckTimeout = 10 * time.Second
+
+func defaultSendTeamControl(id string, cmd team.ControlCmd) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), tuiControlAckTimeout)
+	defer cancel()
+	ack, err := team.DeliverControl(ctx, id, cmd)
+	return ack.CmdID, err
+}
+
 func (t *teamTab) sendControl(id string, cmd team.ControlCmd) (string, error) {
 	if t.sendControlFn != nil {
 		return t.sendControlFn(id, cmd)
 	}
-	return team.SendControl(id, cmd)
+	return defaultSendTeamControl(id, cmd)
 }
 
 func (t *teamTab) finishRun(run *team.RunState, merge bool) error {
