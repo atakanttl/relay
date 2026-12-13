@@ -66,13 +66,13 @@ var TaskIDPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,19}$`)
 
 // TOCSection describes one Markdown heading in spec.md.
 type TOCSection struct {
-	ID        string `json:"id"`                  // stable ID such as "S1", "S2.1"
-	Level     int    `json:"level"`               // heading level 1..6
-	Title     string `json:"title"`               // raw heading title without leading '#'
-	Path      string `json:"path"`                // full heading breadcrumb, e.g. "7 Lifecycle > 7.2 Contract"
-	StartLine int    `json:"start_line"`          // 1-indexed line number in spec.md
-	EndLine   int    `json:"end_line"`            // inclusive 1-indexed end line in spec.md
-	Number    string `json:"number,omitempty"`    // optional leading section number such as "7.2"
+	ID        string `json:"id"`               // stable ID such as "S1", "S2.1"
+	Level     int    `json:"level"`            // heading level 1..6
+	Title     string `json:"title"`            // raw heading title without leading '#'
+	Path      string `json:"path"`             // full heading breadcrumb, e.g. "7 Lifecycle > 7.2 Contract"
+	StartLine int    `json:"start_line"`       // 1-indexed line number in spec.md
+	EndLine   int    `json:"end_line"`         // inclusive 1-indexed end line in spec.md
+	Number    string `json:"number,omitempty"` // optional leading section number such as "7.2"
 }
 
 // Spec holds the snapshotted user input (inline prompt, file, stdin, or combination).
@@ -141,19 +141,19 @@ type Hold struct {
 
 // RunConfig stores the run's effective options and pools.
 type RunConfig struct {
-	Preset          string   `json:"preset,omitempty"`
-	LeadPool        []string `json:"lead_pool"`
-	WorkerPool      []string `json:"worker_pool"`
-	LargePool       []string `json:"large_pool,omitempty"`
-	ReviewerPool    []string `json:"reviewer_pool,omitempty"`
-	CheckOverride   string   `json:"check_override,omitempty"`
-	ParallelOverride int     `json:"parallel_override,omitempty"`
-	OnLimit         string   `json:"on_limit"`
-	FixRounds       int      `json:"fix_rounds"`
-	ReviewContract  bool     `json:"review_contract,omitempty"`
-	AutoApprove     bool     `json:"auto_approve,omitempty"`
-	TurnTimeoutSec  int      `json:"turn_timeout_sec,omitempty"`
-	CheckTimeoutSec int      `json:"check_timeout_sec,omitempty"`
+	Preset           string   `json:"preset,omitempty"`
+	LeadPool         []string `json:"lead_pool"`
+	WorkerPool       []string `json:"worker_pool"`
+	LargePool        []string `json:"large_pool,omitempty"`
+	ReviewerPool     []string `json:"reviewer_pool,omitempty"`
+	CheckOverride    string   `json:"check_override,omitempty"`
+	ParallelOverride int      `json:"parallel_override,omitempty"`
+	OnLimit          string   `json:"on_limit"`
+	FixRounds        int      `json:"fix_rounds"`
+	ReviewContract   bool     `json:"review_contract,omitempty"`
+	AutoApprove      bool     `json:"auto_approve,omitempty"`
+	TurnTimeoutSec   int      `json:"turn_timeout_sec,omitempty"`
+	CheckTimeoutSec  int      `json:"check_timeout_sec,omitempty"`
 }
 
 // RunState is the canonical persisted state in ~/.local/state/relay/teams/<id>/run.json.
@@ -221,7 +221,7 @@ type TaskState struct {
 // Event is one line in events.jsonl (§11).
 type Event struct {
 	Timestamp time.Time `json:"ts"`
-	Kind      string    `json:"kind"`              // phase, task, check, switch, quota, request, control_ack, error, info
+	Kind      string    `json:"kind"` // phase, task, check, switch, quota, request, control_ack, error, info
 	TaskID    string    `json:"task_id,omitempty"`
 	CmdID     string    `json:"cmd_id,omitempty"`
 	OK        *bool     `json:"ok,omitempty"`
