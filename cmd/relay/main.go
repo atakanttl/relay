@@ -59,6 +59,8 @@ func run(args []string) error {
 		return cmdKill(args[1:])
 	case "kill-all", "killall":
 		return cmdKillAll(args[1:])
+	case "race":
+		return cmdRace(args[1:])
 	}
 
 	cfg, err := config.Load()
@@ -999,6 +1001,7 @@ Usage:
   relay tui                               Launch interactive TUI
   relay help                              Show this help
 
+` + raceHelp + `
 Agents:
   pi, codex, claude, agy (gemini), opencode
 
