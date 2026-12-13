@@ -1,6 +1,8 @@
 package backend
 
 import (
+	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -190,12 +192,82 @@ func initTempGitRepo(t *testing.T) string {
 	return dir
 }
 
+func TestCheckRelayDepth(t *testing.T) {
+	t.Setenv("RELAY_MAX_DEPTH", "3")
+	t.Setenv("RELAY_DEPTH", "2")
+	if err := CheckRelayDepth(); err != nil {
+		t.Fatalf("expected spawn below the limit to be allowed: %v", err)
+	}
+	t.Setenv("RELAY_DEPTH", "3")
+	if err := CheckRelayDepth(); err == nil {
+		t.Fatal("expected spawn at the depth limit to fail")
+	}
+}
+
+func TestHeadlessTimeoutWrapsDeadlineExceeded(t *testing.T) {
+	dir := isolateBackendTestEnv(t)
+	bin := filepath.Join(dir, "fake-pi")
+	if err := os.WriteFile(bin, []byte("#!/bin/sh\nexec sleep 10\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.BrandConfig{Command: bin}
+	_, _, _, _, err := runHeadlessTurn(cfg, "pi", "test-model", "", dir, "", "test", 1, 1, nil)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected context.DeadlineExceeded, got %v", err)
+	}
+}
+
+func TestSetupWorktreePinnedBase(t *testing.T) {
+	repo := initTempGitRepo(t)
+	head := func(dir string) string {
+		t.Helper()
+		out, err := gitCmd(dir, "rev-parse", "HEAD").Output()
+		if err != nil {
+			t.Fatalf("resolve HEAD in %s: %v", dir, err)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	commit1 := head(repo)
+	if err := os.WriteFile(filepath.Join(repo, "README.md"), []byte("second\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := gitCmd(repo, "commit", "-am", "second").CombinedOutput(); err != nil {
+		t.Fatalf("second commit failed: %v\n%s", err, out)
+	}
+
+	wt, branch, root, base, err := setupWorktree(repo, "pinned-wt", commit1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rollbackWorktree(root, wt, branch)
+	if base != commit1 {
+		t.Fatalf("resolved base = %q, want %q", base, commit1)
+	}
+	if got := head(wt); got != commit1 {
+		t.Fatalf("worktree HEAD = %q, want %q", got, commit1)
+	}
+	data, err := os.ReadFile(filepath.Join(wt, "README.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != "init\n" {
+		t.Fatalf("worktree README.md = %q, want initial contents", data)
+	}
+}
+
+func TestSetupWorktreeInvalidBase(t *testing.T) {
+	repo := initTempGitRepo(t)
+	if _, _, _, _, err := setupWorktree(repo, "invalid-wt", "missing-ref"); err == nil {
+		t.Fatal("expected invalid worktree base to fail")
+	}
+}
+
 func TestWorktreeSetupAndKillWithInfo(t *testing.T) {
 	isolateBackendTestEnv(t)
 
 	// Non-git dir should fail clearly.
 	nonGit := t.TempDir()
-	if _, _, _, _, err := setupWorktree(nonGit, "bad"); err == nil {
+	if _, _, _, _, err := setupWorktree(nonGit, "bad", ""); err == nil {
 		t.Fatalf("expected error for non-git directory")
 	}
 
@@ -206,7 +278,7 @@ func TestWorktreeSetupAndKillWithInfo(t *testing.T) {
 	t.Setenv("GIT_WORK_TREE", otherRepo)
 
 	// 1. Clean worktree with 0 commits ahead -> removed.
-	wt1, br1, root1, base1, err := setupWorktree(repo, "clean-wt")
+	wt1, br1, root1, base1, err := setupWorktree(repo, "clean-wt", "")
 	if err != nil {
 		t.Fatalf("setupWorktree failed: %v", err)
 	}
@@ -236,7 +308,7 @@ func TestWorktreeSetupAndKillWithInfo(t *testing.T) {
 	}
 
 	// 2. Worktree with an ignored file -> MUST be kept (not silently wiped!).
-	wt2, br2, root2, base2, err := setupWorktree(repo, "ignored-wt")
+	wt2, br2, root2, base2, err := setupWorktree(repo, "ignored-wt", "")
 	if err != nil {
 		t.Fatalf("setupWorktree ignored failed: %v", err)
 	}
@@ -263,7 +335,7 @@ func TestWorktreeSetupAndKillWithInfo(t *testing.T) {
 	}
 
 	// 3. Detached HEAD commit in worktree -> MUST be kept!
-	wt3, br3, root3, base3, err := setupWorktree(repo, "detached-wt")
+	wt3, br3, root3, base3, err := setupWorktree(repo, "detached-wt", "")
 	if err != nil {
 		t.Fatalf("setupWorktree detached failed: %v", err)
 	}

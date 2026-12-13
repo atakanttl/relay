@@ -41,6 +41,11 @@ var gitOverrideEnvKeys = map[string]bool{
 	"GIT_SUPER_PREFIX":                 true,
 }
 
+// CleanGitEnv returns a copy of env without Git repository overrides.
+func CleanGitEnv(env []string) []string {
+	return cleanGitEnv(env)
+}
+
 // cleanGitEnv strips inherited repository-selection Git variables so independent
 // git operations and child agents always respect their own working directory.
 func cleanGitEnv(env []string) []string {

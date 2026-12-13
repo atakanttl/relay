@@ -306,7 +306,12 @@ func gitCmd(dir string, args ...string) *exec.Cmd {
 	return cmd
 }
 
-func setupWorktree(cwd, name string) (wtPath, wtBranch, repoRoot, baseCommit string, err error) {
+// GitCmd builds a Git command for dir without inherited repository overrides.
+func GitCmd(dir string, args ...string) *exec.Cmd {
+	return gitCmd(dir, args...)
+}
+
+func setupWorktree(cwd, name, baseCommit string) (wtPath, wtBranch, repoRoot, resolvedBase string, err error) {
 	rootOut, err := gitCmd(cwd, "rev-parse", "--show-toplevel").CombinedOutput()
 	if err != nil {
 		return "", "", "", "", fmt.Errorf("--worktree requires a git repository (cwd %s is not in a git repo): %w\n%s", cwd, err, strings.TrimSpace(string(rootOut)))
@@ -315,21 +320,30 @@ func setupWorktree(cwd, name string) (wtPath, wtBranch, repoRoot, baseCommit str
 	if repoRoot == "" {
 		return "", "", "", "", fmt.Errorf("--worktree could not determine git repo root for %s", cwd)
 	}
-	headOut, headErr := gitCmd(repoRoot, "rev-parse", "--verify", "HEAD").CombinedOutput()
-	if headErr != nil {
-		return "", "", "", "", fmt.Errorf("--worktree requires at least one commit in %s (make an initial git commit first): %s", repoRoot, strings.TrimSpace(string(headOut)))
+	baseCommit = strings.TrimSpace(baseCommit)
+	if baseCommit == "" {
+		headOut, headErr := gitCmd(repoRoot, "rev-parse", "--verify", "HEAD").CombinedOutput()
+		if headErr != nil {
+			return "", "", "", "", fmt.Errorf("--worktree requires at least one commit in %s (make an initial git commit first): %s", repoRoot, strings.TrimSpace(string(headOut)))
+		}
+		resolvedBase = strings.TrimSpace(string(headOut))
+	} else {
+		baseOut, err := gitCmd(repoRoot, "rev-parse", "--verify", baseCommit+"^{commit}").Output()
+		if err != nil {
+			return "", "", "", "", fmt.Errorf("--worktree invalid base commit %q in %s: %w", baseCommit, repoRoot, err)
+		}
+		resolvedBase = strings.TrimSpace(string(baseOut))
 	}
-	baseCommit = strings.TrimSpace(string(headOut))
 
 	wtPath = filepath.Join(filepath.Dir(repoRoot), filepath.Base(repoRoot)+"-relay-"+name)
 	wtBranch = "relay/" + name
 
-	addOut, err := gitCmd(repoRoot, "worktree", "add", "-b", wtBranch, wtPath, baseCommit).CombinedOutput()
+	addOut, err := gitCmd(repoRoot, "worktree", "add", "-b", wtBranch, wtPath, resolvedBase).CombinedOutput()
 	if err != nil {
 		return "", "", "", "", fmt.Errorf("git worktree add failed: %w\n%s", err, strings.TrimSpace(string(addOut)))
 	}
 
-	return wtPath, wtBranch, repoRoot, baseCommit, nil
+	return wtPath, wtBranch, repoRoot, resolvedBase, nil
 }
 
 // rollbackWorktree is ONLY called for pre-launch failures before any child process has started.

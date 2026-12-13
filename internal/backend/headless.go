@@ -279,7 +279,7 @@ func runHeadlessTurn(brandCfg config.BrandConfig, brand, model, effort, cwd, res
 	errStr := strings.TrimSpace(stderrBuf.String())
 	if runErr != nil {
 		if ctx.Err() == context.DeadlineExceeded {
-			return "", "", turnUsage{}, true, fmt.Errorf("%s headless turn timed out after %ds", brand, timeoutSec)
+			return "", "", turnUsage{}, true, fmt.Errorf("%s headless turn timed out after %ds: %w", brand, timeoutSec, context.DeadlineExceeded)
 		}
 		if ctx.Err() == context.Canceled {
 			return "", "", turnUsage{}, true, fmt.Errorf("%s headless turn interrupted", brand)

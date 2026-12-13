@@ -42,6 +42,12 @@ func checkAndNextRelayDepth() (int, error) {
 	return cur + 1, nil
 }
 
+// CheckRelayDepth reports whether spawning a child would exceed RELAY_MAX_DEPTH.
+func CheckRelayDepth() error {
+	_, err := checkAndNextRelayDepth()
+	return err
+}
+
 // relayDepthEnvArgs returns KEY=VALUE entries to propagate depth limits across backends.
 func relayDepthEnvArgs(nextDepth int) []string {
 	out := []string{fmt.Sprintf("RELAY_DEPTH=%d", nextDepth)}
@@ -53,16 +59,17 @@ func relayDepthEnvArgs(nextDepth int) []string {
 
 // SpawnOpts configures a new subagent spawn.
 type SpawnOpts struct {
-	Brand    string // normalized agent: pi, codex, claude, agy, opencode
-	Model    string // resolved model ID
-	Effort   string // optional effort override
-	Name     string // optional session name (auto-generated if empty)
-	CWD      string // working directory (defaults to os.Getwd)
-	Prompt   string
-	Backend  string // "auto", "hc", or "headless"
-	BG       bool   // return immediately without waiting for first turn (hc backend)
-	Worktree bool   // create an isolated git worktree for this session
-	Timeout  int    // seconds
+	Brand      string // normalized agent: pi, codex, claude, agy, opencode
+	Model      string // resolved model ID
+	Effort     string // optional effort override
+	Name       string // optional session name (auto-generated if empty)
+	CWD        string // working directory (defaults to os.Getwd)
+	Prompt     string
+	Backend    string // "auto", "hc", or "headless"
+	BG         bool   // return immediately without waiting for first turn (hc backend)
+	Worktree   bool   // create an isolated git worktree for this session
+	BaseCommit string // optional commit or ref for the worktree (defaults to HEAD)
+	Timeout    int    // seconds
 
 	generation         string
 	worktreePath       string
@@ -233,7 +240,7 @@ func Spawn(cfg *config.Config, opts SpawnOpts) (*TurnResult, error) {
 	}
 
 	if opts.Worktree {
-		wtPath, wtBranch, repoRoot, baseCommit, err := setupWorktree(opts.CWD, opts.Name)
+		wtPath, wtBranch, repoRoot, baseCommit, err := setupWorktree(opts.CWD, opts.Name, opts.BaseCommit)
 		if err != nil {
 			preLaunchRollback()
 			return nil, err
