@@ -22,6 +22,8 @@ make install        # builds and installs ~/.local/bin/relay
 make install-skill  # symlinks skill/ into detected agent skills dirs (make uninstall-skill to undo)
 ```
 
+For `agy`, the skill is copied to `~/.gemini/config/skills/relay` instead of symlinked (agy refuses to read skills through links outside its config dir), so re-run `make install-skill` after updating the repo.
+
 Or install just the binary with Go (clone or copy `skill/SKILL.md` manually if you also want the agent skill):
 ```sh
 go install github.com/atakanttl/relay/cmd/relay@latest
