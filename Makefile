@@ -1,3 +1,10 @@
+# agy (CLI and desktop app) discovers global skills in ~/.gemini/config/skills. It
+# resolves symlinks and denies reads outside its allowed roots, so it needs a real
+# copy; the marker file records that the copy is ours to refresh or remove.
+AGY_SKILL := $(HOME)/.gemini/config/skills/relay
+AGY_LEGACY := $(HOME)/.gemini/antigravity/skills/relay
+AGY_MARKER := .installed-by-relay
+
 .PHONY: build install install-skill uninstall-skill test clean
 
 build:
@@ -18,7 +25,6 @@ install-skill:
 		"$(HOME)/.pi/agent:$(HOME)/.pi/agent/skills" \
 		"$(HOME)/.claude:$(HOME)/.claude/skills" \
 		"$(HOME)/.codex:$(HOME)/.codex/skills" \
-		"$(HOME)/.gemini/antigravity:$(HOME)/.gemini/antigravity/skills" \
 		"$(HOME)/.config/opencode:$(HOME)/.config/opencode/skills" \
 		"$(HOME)/.agents:$(HOME)/.agents/skills"; do \
 		parent="$${pair%%:*}"; \
@@ -43,6 +49,21 @@ install-skill:
 			failed=1; \
 		fi; \
 	done; \
+	if [ -d "$(HOME)/.gemini" ]; then \
+		target="$(AGY_SKILL)"; \
+		if [ -L "$$target" ] && [ "$$(readlink "$$target")" = "$$SRC" ]; then rm "$$target"; fi; \
+		if [ -L "$$target" ] || { [ -e "$$target" ] && [ ! -f "$$target/$(AGY_MARKER)" ]; }; then \
+			echo "skipped: $$target (already exists and was not installed by relay)"; \
+		elif mkdir -p "$$target" && cp -R "$$SRC/." "$$target/" && touch "$$target/$(AGY_MARKER)"; then \
+			echo "copied: $$SRC -> $$target (re-run make install-skill after editing the skill)"; \
+			linked=$$((linked + 1)); \
+			if [ -L "$(AGY_LEGACY)" ] && [ "$$(readlink "$(AGY_LEGACY)")" = "$$SRC" ]; then \
+				rm "$(AGY_LEGACY)" && echo "removed: $(AGY_LEGACY) (agy does not read this path)"; \
+			fi; \
+		else \
+			failed=1; \
+		fi; \
+	fi; \
 	if [ "$$linked" -eq 0 ] && [ "$$failed" -eq 0 ]; then \
 		echo "no supported agent config directories found; symlink $$SRC manually into your skills dir"; \
 	fi; \
@@ -71,6 +92,9 @@ uninstall-skill:
 			fi; \
 		fi; \
 	done; \
+	if [ ! -L "$(AGY_SKILL)" ] && [ -f "$(AGY_SKILL)/$(AGY_MARKER)" ]; then \
+		if rm -r "$(AGY_SKILL)"; then echo "removed: $(AGY_SKILL)"; else failed=1; fi; \
+	fi; \
 	exit "$$failed"
 
 test:
